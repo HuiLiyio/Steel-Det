@@ -33,7 +33,6 @@ CLS_LOWER_PLATFORM = 3  # det-1 标签
 ROLLER_COUNT = 7
 WARNING_ROLLERS = (2, 6)
 WARNING_COLORS = ((30, 180, 255), (70, 100, 255))
-# 上平台标定 4 个料杆位置点，水平方向至少覆盖 3 个点才放行。
 ROD_COUNT = 4
 MIN_COVERED_RODS = 3
 ROD_COLOR = (255, 215, 70)

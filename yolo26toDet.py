@@ -3,13 +3,13 @@
 """相机取流与双钢坯共用检测流程。
 
 状态 0 保留现有进料判定，并记录平台和完整的七根轴辊。
-状态 1 等钢坯连续停稳后检查警戒线，通过后复用该帧顶点检查料杆点覆盖。
+状态 1 等钢坯连续停稳后检查警戒线，通过后复用该帧顶点检查料杆覆盖。
 状态 2 逐帧运行整帧检测，钢坯下边界 y2 向下越过下平台上边界 y1 时切换到状态 3。
 状态 3 检查下方钢坯是否连续三帧未检出，或其左边界是否越过下平台右边界。
 状态 4 确认离场并释放钢坯。
 前块处于状态 3 时，后块可以确认进入上平台，并在状态 1 等待前块离场。
 
-用 --calibrate-only 在相机首帧上标定两条警戒线和四根料杆的位置点。
+用 --calibrate-only 在相机首帧上标定两条警戒线和四根料杆。
 """
 
 import json
@@ -183,40 +183,43 @@ def build_warning_lines(layout, angles):
     return left, right
 
 
-def build_rod_points(platform, points):
-    """校验并返回四根料杆的标定位置点。
+def build_rod_lines(platform, axes):
+    """根据标定端点 axes 生成平台框 platform 内的四根料杆轴线。
 
-    points 为每根料杆一个原图坐标点，返回按输入顺序排列的点元组。
-    点数不符、坐标无效或点不在上平台框内时返回 None。
+    每根料杆由两个原图坐标点定义，返回从左到右排列的轴线。
+    端点无效、线段缺少共同高度区间或轴线相交时返回 None。
     """
-    if len(points) != ROD_COUNT:
+    if len(axes) != ROD_COUNT:
         return None
-    result = []
-    for point in points:
-        try:
-            if len(point) != 2:
-                return None
-            x, y = float(point[0]), float(point[1])
-        except (TypeError, ValueError):
+    lines = []
+    for (x1, y1), (x2, y2) in axes:
+        if y1 == y2:
             return None
-        if not (math.isfinite(x) and math.isfinite(y)):
+        line = clip_platform_line(x1, y1, (x2 - x1) / (y2 - y1), platform)
+        if line is None:
             return None
-        if not (platform.x1 <= x <= platform.x2 and platform.y1 <= y <= platform.y2):
-            return None
-        result.append((x, y))
-    return tuple(result)
+        lines.append(line)
+    start = max(line.y_min for line in lines)
+    end = min(line.y_max for line in lines)
+    if start >= end:
+        return None
+    lines.sort(key=lambda line: line.x_at(start))
+    if any(left.x_at(start) >= right.x_at(start) or left.x_at(end) >= right.x_at(end)
+           for left, right in zip(lines, lines[1:])):
+        return None
+    return tuple(lines)
 
 
 @dataclass(frozen=True)
 class Calibration:
     layout: RollerLayout
     angles: tuple
-    rod_points: tuple
+    rod_axes: tuple
 
     def for_frame(self, frame_size):
-        """按当前图像尺寸 frame_size（高, 宽）换算平台、轴辊和料杆点坐标。
+        """按当前图像尺寸 frame_size（高, 宽）换算平台、轴辊和料杆坐标。
 
-        返回缩放后的轴辊布局和料杆位置点。宽高比不兼容时返回 (None, None)。
+        返回缩放后的轴辊布局和料杆轴线。宽高比不兼容时返回 (None, None)。
         """
         source_h, source_w = self.layout.frame_size
         height, width = frame_size
@@ -230,8 +233,8 @@ class Calibration:
 
         platform = scale_box(self.layout.platform)
         rollers = tuple(scale_box(box) for box in self.layout.rollers)
-        points = tuple((x * scale, y * scale) for x, y in self.rod_points)
-        return RollerLayout(platform, rollers, frame_size), points
+        axes = tuple(tuple((x * scale, y * scale) for x, y in axis) for axis in self.rod_axes)
+        return RollerLayout(platform, rollers, frame_size), build_rod_lines(platform, axes)
 
 
 @dataclass(frozen=True)
@@ -271,15 +274,16 @@ def measure_clearance(points, lines):
     return Clearance(left, right, left_line.x_at(left[1]), right_line.x_at(right[1]))
 
 
-def count_covered_rods(clearance, points):
-    """统计钢坯横向覆盖的料杆位置点数量。
+def count_covered_rods(clearance, rods):
+    """统计钢坯覆盖的料杆根数。
 
-    clearance 提供钢坯左右极值点，points 为已标定的料杆位置点。
-    料杆点的横坐标严格位于钢坯左右极值点之间时计作覆盖。
+    clearance 提供钢坯左右极值点，rods 为已标定的料杆轴线。
+    料杆在左右极值点的高度均须有有效坐标，并严格落在相应的钢坯边界内。
     """
-    lx = clearance.left_point[0]
-    rx = clearance.right_point[0]
-    return sum(lx < x < rx for x, _ in points)
+    lx, ly = clearance.left_point
+    rx, ry = clearance.right_point
+    return sum(rod.covers(ly) and rod.covers(ry)
+               and lx < rod.x_at(ly) and rod.x_at(ry) < rx for rod in rods)
 
 
 @dataclass
@@ -345,7 +349,7 @@ class EntryStateMachine:
         self.calibration = calibration
         self.layout = None
         self.warning_lines = None
-        self.rod_points = None
+        self.rod_lines = None
         self.covered_rods = None
         self.last_box = None
 
@@ -373,7 +377,7 @@ class EntryStateMachine:
             if self.entry_streak >= self.entry_frames:
                 self.state = 1
                 if self.calibration is not None:
-                    self.layout, self.rod_points = self.calibration.for_frame(frame_size)
+                    self.layout, self.rod_lines = self.calibration.for_frame(frame_size)
                 self.warning_lines = build_warning_lines(self.layout, self.angles)
                 self.note = "钢坯已进入平台"
                 return
@@ -428,7 +432,7 @@ class EntryStateMachine:
         """执行状态 1 的警戒线与料杆覆盖判定。
 
         corners 为当前帧的钢坯顶点检测结果，frame_size 为图像 (高, 宽)。
-        先检查警戒线，再在通过后统计覆盖点数。两项均通过时切换到状态 2。
+        先检查警戒线，再在通过后统计覆盖根数。两项均通过时切换到状态 2。
         返回警戒线判定结果，缺少判定条件时返回 None。
         """
         self.covered_rods = None
@@ -455,14 +459,14 @@ class EntryStateMachine:
                 clearance.right_point[0], clearance.right_limit)
             if not clearance.safe:
                 return clearance
-            if self.rod_points is None:
-                self.note += " | 等待四根料杆位置点标定"
+            if self.rod_lines is None:
+                self.note += " | 等待四根料杆标定"
                 return clearance
 
-            # 警戒线通过后，使用同一帧的左右极值检查料杆点覆盖。
-            self.covered_rods = count_covered_rods(clearance, self.rod_points)
+            # 警戒线通过后，使用同一帧的左右极值检查料杆覆盖。
+            self.covered_rods = count_covered_rods(clearance, self.rod_lines)
             label = "料杆预警：覆盖不足" if self.rod_shortage else "料杆覆盖"
-            self.note += " | %s %d/%d，至少 %d 个点" % (
+            self.note += " | %s %d/%d，至少 %d 根" % (
                 label, self.covered_rods, ROD_COUNT, MIN_COVERED_RODS)
             if not self.rod_shortage:
                 self.state = 2
@@ -777,7 +781,7 @@ def warmup_model(model, imgsz, device):
 # 标定
 # ======================================================================
 def calibrate_geometry(frame, layout, initial_angles=None):
-    """以 frame 和轴辊布局 layout 打开交互标定，设置警戒线和料杆位置点。
+    """以 frame 和轴辊布局 layout 打开交互标定，设置警戒线和料杆轴线。
 
     initial_angles 为可选的初始警戒线角度。用户确认后返回 Calibration，取消时返回 None。
     """
@@ -785,12 +789,12 @@ def calibrate_geometry(frame, layout, initial_angles=None):
         frame, layout.platform, tuple(map(top_midpoint, layout.rollers)), initial_angles,
         project_line=lambda x, y, slope: clip_platform_line(x, y, slope, layout.platform),
         validate_warnings=lambda angles: build_warning_lines(layout, angles) is not None,
-        validate_rods=lambda points: build_rod_points(layout.platform, points) is not None,
+        validate_rods=lambda axes: build_rod_lines(layout.platform, axes) is not None,
     )
     if geometry is None:
         return None
-    angles, rod_points = geometry
-    return Calibration(layout, angles, rod_points)
+    angles, rod_axes = geometry
+    return Calibration(layout, angles, rod_axes)
 
 
 def read_camera_calibration_frame(source, timeout):
@@ -877,7 +881,7 @@ def save_calibration(path, image_path, calibration):
         "platform": asdict(calibration.layout.platform),
         "rollers": [asdict(box) for box in calibration.layout.rollers],
         "roller_angles": calibration.angles,
-        "rod_points": calibration.rod_points,
+        "rod_axes": calibration.rod_axes,
     }
     with tempfile.NamedTemporaryFile("w", dir=directory, encoding="utf-8",
                                      prefix=".calibration-", delete=False) as output:
@@ -893,21 +897,19 @@ def save_calibration(path, image_path, calibration):
 
 
 def load_calibration(path):
-    """读取 path 指定的 JSON，校验平台、轴辊、警戒线与料杆点后返回 Calibration。"""
+    """读取 path 指定的 JSON，校验平台、轴辊、警戒线与料杆几何后返回 Calibration。"""
     with open(path, encoding="utf-8") as source:
         data = json.load(source)
     try:
-        if "rod_points" not in data:
-            if "rod_axes" in data:
-                raise ValueError("检测到旧版 rod_axes，请重新标定料杆位置点")
-            raise ValueError("缺少 rod_points，请重新标定料杆位置点")
         frame_size = tuple(data["frame_size"])
         platform = Box(**data["platform"])
         rollers = [Box(**entry) for entry in data["rollers"]]
         angles = tuple(float(angle) for angle in data["roller_angles"])
-        points = tuple(tuple(float(v) for v in point) for point in data["rod_points"])
-        if len(points) != ROD_COUNT or any(len(point) != 2 for point in points):
-            raise ValueError("需要四根料杆，每根一个原图坐标点")
+        axes = tuple(tuple(tuple(float(v) for v in point) for point in axis)
+                     for axis in data["rod_axes"])
+        if len(axes) != ROD_COUNT or any(len(axis) != 2 or any(len(point) != 2 for point in axis)
+                                         for axis in axes):
+            raise ValueError("需要四根料杆，每根两个原图坐标点")
         if len(angles) != 2 or not all(-90 < angle < 90 for angle in angles):
             raise ValueError("需要两个 (-90, 90) 内的轴辊角度")
         height, width = frame_size
@@ -915,15 +917,14 @@ def load_calibration(path):
                 or not all(0 <= box.x1 < box.x2 <= width and 0 <= box.y1 < box.y2 <= height
                            for box in (platform, *rollers))):
             raise ValueError("平台或轴辊框超出标定图")
-        if not all(0 <= x < width and 0 <= y < height for x, y in points):
+        if not all(0 <= x < width and 0 <= y < height for axis in axes for x, y in axis):
             raise ValueError("料杆标定点超出标定图")
         layout = find_roller_layout({CLS_ROLLER: rollers}, platform, frame_size)
-        rod_points = build_rod_points(platform, points)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("标定文件无效：%s" % exc) from exc
-    if layout is None or build_warning_lines(layout, angles) is None or rod_points is None:
-        raise ValueError("标定图尺寸、警戒线或料杆点无效：%s" % path)
-    return Calibration(layout, angles, rod_points)
+    if layout is None or build_warning_lines(layout, angles) is None or build_rod_lines(platform, axes) is None:
+        raise ValueError("标定图尺寸、警戒线或料杆轴线无效：%s" % path)
+    return Calibration(layout, angles, axes)
 
 
 # ======================================================================
@@ -1078,7 +1079,7 @@ def run_with_calibration(args, frame_input, entry_frames, det_path, det, device,
     if angles is not None:
         print("[calibration] 轴辊 2 / 6：%.2f°, %.2f°" % tuple(angles))
     if calibration is None:
-        print("[calibration] 等待四根料杆位置点标定，可先运行 --calibrate-only")
+        print("[calibration] 等待四根料杆标定，可先运行 --calibrate-only")
 
     view = DetectionView(args.width, args.hold, args.no_window)
     view.open()
