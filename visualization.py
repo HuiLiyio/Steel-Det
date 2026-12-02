@@ -191,7 +191,7 @@ def draw_warning_lines(img, lines, platform, shift=(0, 0), colors=WARNING_COLORS
 
 def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
                      project_line, validate_warnings, validate_rods):
-    """返回用户确认的警戒线角度和料杆端点，取消时返回 None。"""
+    """返回用户确认的警戒线角度和料杆位置点，取消时返回 None。"""
     h, w = frame.shape[:2]
     left = max(0, math.floor(platform.x1) - 24)
     top = max(0, math.floor(platform.y1) - 24)
@@ -199,9 +199,9 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
     bottom = min(h, math.ceil(platform.y2) + 24)
     base = frame[top:bottom, left:right]
     header_height = 75
-    widget = "Calibrate warning lines and support rods"
+    widget = "Calibrate warning lines and rod points"
     angles = list(initial_angles) if initial_angles is not None else [None, None]
-    rod_axes = [[] for _ in range(ROD_COUNT)]
+    rod_points = [None for _ in range(ROD_COUNT)]
     marking_rods = False
     active = 0
     message = ""
@@ -220,18 +220,15 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
             return
         point = mouse_point
         if marking_rods:
-            axis = rod_axes[active]
-            if len(axis) == 2:
-                axis.clear()
-            if axis and abs(point[1] - axis[0][1]) < 1:
-                message = "Choose a second point at a different height."
+            if not (platform.x1 <= point[0] <= platform.x2
+                    and platform.y1 <= point[1] <= platform.y2):
+                message = "Point must be inside the platform."
                 return
-            axis.append(point)
+            rod_points[active] = point
             message = ""
-            if len(axis) == 2:
-                mouse_point = None
-                if active + 1 < ROD_COUNT and not rod_axes[active + 1]:
-                    active += 1
+            mouse_point = None
+            if active + 1 < ROD_COUNT and rod_points[active + 1] is None:
+                active += 1
             return
         ax, ay = roller_anchors[WARNING_ROLLERS[active] - 1]
         dx, dy = point[0] - ax, point[1] - ay
@@ -245,15 +242,9 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
             active = 1
 
     def preview_line():
-        if mouse_point is None:
+        if marking_rods or mouse_point is None:
             return None
-        if marking_rods:
-            axis = rod_axes[active]
-            if len(axis) != 1:
-                return None
-            ax, ay = axis[0]
-        else:
-            ax, ay = roller_anchors[WARNING_ROLLERS[active] - 1]
+        ax, ay = roller_anchors[WARNING_ROLLERS[active] - 1]
         dx, dy = mouse_point[0] - ax, mouse_point[1] - ay
         if abs(dy) < 1:
             return None
@@ -281,21 +272,21 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
             draw_warning_lines(img, lines, platform, (left, top))
             heading = np.full((header_height, view_w, 3), (29, 37, 49), dtype=np.uint8)
             if marking_rods:
-                for i, axis in enumerate(rod_axes, 1):
-                    if len(axis) == 2:
-                        (x1, y1), (x2, y2) = axis
-                        line = project_line(x1, y1, (x2 - x1) / (y2 - y1))
-                        draw_warning_lines(img, (line,), platform, (left, top), (ROD_COLOR,))
-                    for x, y in axis:
-                        cv2.circle(img, (round(x-left), round(y-top)), 5, ROD_COLOR, -1)
-                    if axis:
-                        x, y = axis[0]
-                        put_text(img, "Rod %d" % i, (round(x-left)+8, round(y-top)+14),
-                                 ROD_COLOR, .58, 1)
-                instruction = ("Rod %d: click first point, move to preview, click second point.  "
+                for i, point in enumerate(rod_points, 1):
+                    if point is None:
+                        continue
+                    x, y = point
+                    px, py = round(x - left), round(y - top)
+                    cv2.circle(img, (px, py), 5, ROD_COLOR, -1, cv2.LINE_AA)
+                    put_text(img, "Rod %d" % i, (px + 8, py + 14), ROD_COLOR, .58, 1)
+                if mouse_point is not None:
+                    mx, my = mouse_point
+                    cv2.drawMarker(img, (round(mx - left), round(my - top)), (250, 250, 250),
+                                   cv2.MARKER_CROSS, 13, 1, cv2.LINE_AA)
+                instruction = ("Rod %d: click one point on the rod.  "
                                "1-4 select | Enter save | B back | R reset | Q quit" % (active + 1))
-                values = ["Rod %d: %d/2" % (i, len(axis))
-                          for i, axis in enumerate(rod_axes, 1)]
+                values = ["Rod %d: %s" % (i, "set" if point is not None else "unset")
+                          for i, point in enumerate(rod_points, 1)]
             else:
                 instruction = ("Roller %d: move to preview, click to set.  2/6 select  |  Enter next  |  "
                                "R reset  |  Q quit" % WARNING_ROLLERS[active])
@@ -327,13 +318,12 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
                 elif key == ord("b"):
                     marking_rods, active, message = False, 0, ""
                 elif key == ord("r"):
-                    for axis in rod_axes:
-                        axis.clear()
+                    rod_points[:] = [None] * ROD_COUNT
                     active, message = 0, ""
                 elif key in (10, 13):
-                    if all(len(axis) == 2 for axis in rod_axes) and validate_rods(rod_axes):
-                        return tuple(angles), tuple(tuple(axis) for axis in rod_axes)
-                    message = "Mark four distinct, non-crossing rod axes inside the platform."
+                    if all(point is not None for point in rod_points) and validate_rods(rod_points):
+                        return tuple(angles), tuple(rod_points)
+                    message = "Set four rod points inside the platform."
             elif key in (ord("2"), ord("6")):
                 active = WARNING_ROLLERS.index(int(chr(key)))
             elif key == ord("r"):
@@ -446,9 +436,9 @@ def render_frame(frame, updates, width, confirmed_strip=None):
             "SAFE" if clearance.right_safe else "DANGER", clearance.right_point[0], clearance.right_limit)
         if clearance.safe:
             if sm.covered_rods is None:
-                text += "     RODS NOT CALIBRATED"
+                text += "     ROD POINTS NOT CALIBRATED"
             else:
-                label = "ROD COVERAGE LOW" if rod_warning else "RODS"
+                label = "ROD POINT COVERAGE LOW" if rod_warning else "ROD POINTS"
                 text += "     %s %d/%d (NEED %d)" % (
                     label, sm.covered_rods, ROD_COUNT, MIN_COVERED_RODS)
     elif sm.state == 1:
