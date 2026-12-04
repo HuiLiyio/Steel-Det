@@ -9,7 +9,7 @@
 状态 4 确认离场并释放钢坯。
 前块处于状态 3 时，后块可以确认进入上平台，并在状态 1 等待前块离场。
 
-用 --calibrate-only 在相机首帧上标定两条警戒线和四根料杆的位置点。
+用 --calibrate-only 预览相机画面，按 Enter 选帧后标定警戒线和料杆位置点。
 """
 
 import json
@@ -41,7 +41,11 @@ from config import (
     STOP_TOLERANCE_PX,
     WARNING_ROLLERS,
 )
-from visualization import DetectionView, edit_calibration
+from visualization import (
+    DetectionView,
+    edit_calibration,
+    select_live_calibration_frame,
+)
 
 try:
     from ultralytics import YOLO
@@ -90,9 +94,24 @@ def pick_largest(boxes):
 
 @dataclass(frozen=True)
 class RollerLayout:
-    platform: Box
+    platform: Box | None
     rollers: tuple
     frame_size: tuple
+    warning_anchors: tuple | None = None
+
+    @property
+    def bounds(self):
+        """返回几何裁剪范围，手动标定时用整幅图作为预览范围。"""
+        if self.platform is not None:
+            return self.platform
+        height, width = self.frame_size
+        return Box(0, 0, width, height, 0.0, CLS_PLATFORM)
+
+    def anchors_by_number(self):
+        """返回按轴辊编号索引的上边中点。手动标定只提供第 2、6 根。"""
+        if self.warning_anchors is not None:
+            return dict(zip(WARNING_ROLLERS, self.warning_anchors))
+        return {number: top_midpoint(box) for number, box in enumerate(self.rollers, 1)}
 
 
 @dataclass(frozen=True)
@@ -136,14 +155,12 @@ def top_midpoint(box):
     return (box.x1 + box.x2) / 2, box.y1
 
 
-def clip_warning_line(roller, platform, angle):
-    # The roller top midpoint anchors the line. Project in both directions:
-    # billet vertices can lie above the anchor but still inside the platform.
-    """以轴辊框 roller 的上边中点为锚点，生成 platform 内的警戒线。
+def clip_warning_line(anchor, platform, angle):
+    """用轴辊上边中点 anchor 生成 platform 内的警戒线。
 
     angle 为相对向下竖直方向的角度，向右倾为正。线段落不到平台内时返回 None。
     """
-    x, y = top_midpoint(roller)
+    x, y = anchor
     return clip_platform_line(x, y, math.tan(math.radians(angle)), platform)
 
 
@@ -172,13 +189,18 @@ def build_warning_lines(layout, angles):
     """
     if layout is None or angles is None:
         return None
-    left, right = (clip_warning_line(layout.rollers[number - 1], layout.platform, angle)
+    anchors = layout.anchors_by_number()
+    left, right = (clip_warning_line(anchors[number], layout.bounds, angle)
                    for number, angle in zip(WARNING_ROLLERS, angles))
     if left is None or right is None:
         return None
     start = max(left.y_min, right.y_min)
     end = min(left.y_max, right.y_max)
-    if start >= end or any(left.x_at(y) >= right.x_at(y) for y in (start, end)):
+    if start >= end:
+        return None
+    ordered = [left.x_at(y) < right.x_at(y) for y in (start, end)]
+    # 整图标定允许两线在平台外相交，执行检测时按上平台框检查完整通道。
+    if not (any(ordered) if layout.platform is None else all(ordered)):
         return None
     return left, right
 
@@ -213,10 +235,10 @@ class Calibration:
     angles: tuple
     rod_points: tuple
 
-    def for_frame(self, frame_size):
+    def for_frame(self, frame_size, platform=None):
         """按当前图像尺寸 frame_size（高, 宽）换算平台、轴辊和料杆点坐标。
 
-        返回缩放后的轴辊布局和料杆位置点。宽高比不兼容时返回 (None, None)。
+        没有保存平台框时使用检测阶段传入的 platform。宽高比不兼容时返回 (None, None)。
         """
         source_h, source_w = self.layout.frame_size
         height, width = frame_size
@@ -228,10 +250,14 @@ class Calibration:
             return Box(box.x1 * scale, box.y1 * scale, box.x2 * scale, box.y2 * scale,
                        box.conf, box.cls)
 
-        platform = scale_box(self.layout.platform)
+        if self.layout.platform is not None:
+            platform = scale_box(self.layout.platform)
         rollers = tuple(scale_box(box) for box in self.layout.rollers)
+        anchors = self.layout.warning_anchors
+        if anchors is not None:
+            anchors = tuple((x * scale, y * scale) for x, y in anchors)
         points = tuple((x * scale, y * scale) for x, y in self.rod_points)
-        return RollerLayout(platform, rollers, frame_size), points
+        return RollerLayout(platform, rollers, frame_size, anchors), points
 
 
 @dataclass(frozen=True)
@@ -373,7 +399,7 @@ class EntryStateMachine:
             if self.entry_streak >= self.entry_frames:
                 self.state = 1
                 if self.calibration is not None:
-                    self.layout, self.rod_points = self.calibration.for_frame(frame_size)
+                    self.layout, self.rod_points = self.calibration.for_frame(frame_size, platform)
                 self.warning_lines = build_warning_lines(self.layout, self.angles)
                 self.note = "钢坯已进入平台"
                 return
@@ -776,37 +802,31 @@ def warmup_model(model, imgsz, device):
 # ======================================================================
 # 标定
 # ======================================================================
-def calibrate_geometry(frame, layout, initial_angles=None):
-    """以 frame 和轴辊布局 layout 打开交互标定，设置警戒线和料杆位置点。
+def calibrate_geometry(frame, layout, initial_angles=None, width=1100):
+    """在 frame 上标定警戒线和料杆点，layout 为 None 时手动点选锚点。
 
-    initial_angles 为可选的初始警戒线角度。用户确认后返回 Calibration，取消时返回 None。
+    initial_angles 为已有布局的初始警戒线角度，width 为预览宽度。
+    用户确认后返回 Calibration，取消时返回 None。
     """
+    frame_size = frame.shape[:2]
+    bounds = (layout or RollerLayout(None, (), frame_size)).bounds
+
+    def layout_for_anchors(anchors):
+        if layout is not None:
+            return layout
+        return RollerLayout(None, (), frame_size, tuple(anchors[number] for number in WARNING_ROLLERS))
+
     geometry = edit_calibration(
-        frame, layout.platform, tuple(map(top_midpoint, layout.rollers)), initial_angles,
-        project_line=lambda x, y, slope: clip_platform_line(x, y, slope, layout.platform),
-        validate_warnings=lambda angles: build_warning_lines(layout, angles) is not None,
-        validate_rods=lambda points: build_rod_points(layout.platform, points) is not None,
+        frame, bounds, layout.anchors_by_number() if layout is not None else None, initial_angles,
+        project_line=lambda x, y, slope: clip_platform_line(x, y, slope, bounds),
+        validate_warnings=lambda anchors, angles: build_warning_lines(layout_for_anchors(anchors), angles) is not None,
+        validate_rods=lambda points: build_rod_points(bounds, points) is not None,
+        width=width,
     )
     if geometry is None:
         return None
-    angles, rod_points = geometry
-    return Calibration(layout, angles, rod_points)
-
-
-def read_camera_calibration_frame(source, timeout):
-    """从已启动的帧源 source 读取首个有效图像作为标定参考。
-
-    timeout 为等待秒数，非正数表示不限时。超时或取流停止时抛出 ValueError。
-    """
-    started = time.perf_counter()
-    while source.is_running:
-        ok, frame = source.read()
-        if ok and frame is not None and frame.size:
-            return frame
-        if timeout > 0 and time.perf_counter() - started >= timeout:
-            raise ValueError("等待相机标定首帧超时（%g 秒）" % timeout)
-        time.sleep(0.01)
-    raise ValueError("相机在取得标定首帧前停止取流")
+    anchors, angles, rod_points = geometry
+    return Calibration(layout_for_anchors(anchors), angles, rod_points)
 
 
 def detect_calibration_layout(frame, args, det, device, reference_name):
@@ -825,15 +845,16 @@ def detect_calibration_layout(frame, args, det, device, reference_name):
 
 
 class CameraInput:
-    """提供 RTSP 首帧标定、实时计时和断帧处理规则。"""
+    """提供 RTSP 选帧标定、实时计时和断帧处理规则。"""
 
     entry_frames = CAMERA_ENTRY_FRAMES
     force_calibration = False
+    manual_calibration = True
     reset_on_gap = True
     summary_time_label = None
 
     def __init__(self, args):
-        """保存相机运行参数 args，供取流和首帧标定使用。"""
+        """保存相机运行参数 args，供取流和选帧标定使用。"""
         self.args = args
 
     def open(self):
@@ -841,16 +862,19 @@ class CameraInput:
         return open_camera_source(self.args)
 
     def calibration_reference(self, open_source):
-        """通过 open_source 打开或复用取流，读取相机首帧。
+        """通过 open_source 打开或复用取流，等用户按 Enter 选帧。
 
         返回 (参考数据, 退出码)，参考数据包含图像、空文件路径和诊断名称。取流失败时传回原退出码。
         """
         source, status = open_source()
         if source is None:
             return None, status
-        frame = read_camera_calibration_frame(source, self.args.no_frame_timeout)
-        print("[calibration] 使用相机首帧标定")
-        return (frame, None, "相机首帧"), 0
+        frame = select_live_calibration_frame(source, self.args.no_frame_timeout, self.args.width)
+        if frame is None:
+            print("[info] 标定取消")
+            return None, 0
+        print("[calibration] 使用 Enter 选取的相机画面标定")
+        return (frame, None, "相机选帧"), 0
 
     def read(self, source):
         """从实时帧源 source 读取最新画面。
@@ -874,11 +898,15 @@ def save_calibration(path, image_path, calibration):
     data = {
         "image": os.path.relpath(image_path, directory) if image_path is not None else None,
         "frame_size": calibration.layout.frame_size,
-        "platform": asdict(calibration.layout.platform),
-        "rollers": [asdict(box) for box in calibration.layout.rollers],
         "roller_angles": calibration.angles,
         "rod_points": calibration.rod_points,
     }
+    if calibration.layout.platform is not None:
+        data["platform"] = asdict(calibration.layout.platform)
+    if calibration.layout.warning_anchors is None:
+        data["rollers"] = [asdict(box) for box in calibration.layout.rollers]
+    else:
+        data["warning_anchors"] = calibration.layout.warning_anchors
     with tempfile.NamedTemporaryFile("w", dir=directory, encoding="utf-8",
                                      prefix=".calibration-", delete=False) as output:
         temp_path = output.name
@@ -902,8 +930,9 @@ def load_calibration(path):
                 raise ValueError("检测到旧版 rod_axes，请重新标定料杆位置点")
             raise ValueError("缺少 rod_points，请重新标定料杆位置点")
         frame_size = tuple(data["frame_size"])
-        platform = Box(**data["platform"])
-        rollers = [Box(**entry) for entry in data["rollers"]]
+        manual = "warning_anchors" in data
+        platform = None if manual and "platform" not in data else Box(**data["platform"])
+        rollers = [] if manual else [Box(**entry) for entry in data["rollers"]]
         angles = tuple(float(angle) for angle in data["roller_angles"])
         points = tuple(tuple(float(v) for v in point) for point in data["rod_points"])
         if len(points) != ROD_COUNT or any(len(point) != 2 for point in points):
@@ -911,14 +940,27 @@ def load_calibration(path):
         if len(angles) != 2 or not all(-90 < angle < 90 for angle in angles):
             raise ValueError("需要两个 (-90, 90) 内的轴辊角度")
         height, width = frame_size
-        if (platform.cls != CLS_PLATFORM or any(box.cls != CLS_ROLLER for box in rollers)
+        boxes = rollers if platform is None else [platform, *rollers]
+        if ((platform is not None and platform.cls != CLS_PLATFORM)
+                or any(box.cls != CLS_ROLLER for box in rollers)
                 or not all(0 <= box.x1 < box.x2 <= width and 0 <= box.y1 < box.y2 <= height
-                           for box in (platform, *rollers))):
+                           for box in boxes)):
             raise ValueError("平台或轴辊框超出标定图")
         if not all(0 <= x < width and 0 <= y < height for x, y in points):
             raise ValueError("料杆标定点超出标定图")
-        layout = find_roller_layout({CLS_ROLLER: rollers}, platform, frame_size)
-        rod_points = build_rod_points(platform, points)
+        if manual:
+            anchors = tuple(tuple(float(v) for v in point) for point in data["warning_anchors"])
+            layout = RollerLayout(platform, (), frame_size, anchors)
+            bounds = layout.bounds
+            if (len(anchors) != 2 or any(len(point) != 2 for point in anchors)
+                    or not all(bounds.x1 <= x <= bounds.x2 and bounds.y1 <= y <= bounds.y2
+                               for x, y in anchors)
+                    or anchors[0][0] >= anchors[1][0]):
+                raise ValueError("需要按从左到右顺序提供标定范围内的两个警戒线锚点")
+        else:
+            layout = find_roller_layout({CLS_ROLLER: rollers}, platform, frame_size)
+            bounds = platform
+        rod_points = build_rod_points(bounds, points)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("标定文件无效：%s" % exc) from exc
     if layout is None or build_warning_lines(layout, angles) is None or rod_points is None:
@@ -969,42 +1011,51 @@ def run(args):
 
 
 def run_detection(args, frame_input):
-    """加载整帧检测模型，再按帧源规则运行标定和检测。
+    """按帧源规则运行标定和检测。
 
     args 提供权重路径、设备、确认帧数等运行参数。
     frame_input 定义如何打开帧源、取得标定参考、读取画面和计时。返回流程退出码。
     """
     entry_frames = args.entry_frames or frame_input.entry_frames
+    models = None
+    if not frame_input.manual_calibration:
+        models = load_full_frame_model(args)
+        if models is None:
+            return 3
 
+    with ExitStack() as source_cleanup:
+        return run_with_calibration(args, frame_input, entry_frames, models, source_cleanup)
+
+
+def load_full_frame_model(args):
+    """根据 args 的权重和设备设置加载整帧模型，返回 (权重路径, 模型, 设备)。"""
     det_path = resolve_path(args.det_model)
     if not det_path:
         print("[error] 找不到检测权重：%s" % args.det_model)
-        return 3
+        return None
 
     device = pick_device(args.device)
     try:
         det = YOLO(det_path)
     except Exception as e:
         print("[error] 模型加载失败：%s" % e)
-        return 3
+        return None
 
-    with ExitStack() as source_cleanup:
-        return run_with_calibration(args, frame_input, entry_frames, det_path, det, device,
-                                    source_cleanup)
+    return det_path, det, device
 
 
-def run_with_calibration(args, frame_input, entry_frames, det_path, det, device, source_cleanup):
+def run_with_calibration(args, frame_input, entry_frames, models, source_cleanup):
     """加载或执行标定，再逐帧推理、更新状态机并输出画面与证据帧。
 
     args 为运行参数，frame_input 提供输入规则，entry_frames 为进料确认帧数。
-    det_path 为整帧权重路径，det 为已加载模型，device 为推理设备。
+    models 包含整帧权重路径、模型和设备，允许在手动标定结束后再加载。
     source_cleanup 登记帧源的退出清理。返回流程退出码。
     """
     source = None
 
     def open_source():
         nonlocal source
-        # 首帧标定若已启动取流，检测阶段继续使用同一帧源。
+        # 标定预览若已启动取流，检测阶段继续使用同一帧源。
         if source is not None:
             return source, 0
         source, status = frame_input.open()
@@ -1023,8 +1074,12 @@ def run_with_calibration(args, frame_input, entry_frames, det_path, det, device,
             if reference_data is None:
                 return status
             reference, image_path, reference_name = reference_data
-            layout = detect_calibration_layout(reference, args, det, device, reference_name)
-            calibration = calibrate_geometry(reference, layout, angles)
+            if frame_input.manual_calibration:
+                calibration = calibrate_geometry(reference, None, width=args.width)
+            else:
+                _, det, device = models
+                layout = detect_calibration_layout(reference, args, det, device, reference_name)
+                calibration = calibrate_geometry(reference, layout, angles)
             if calibration is None:
                 print("[info] 标定取消")
                 return 0
@@ -1032,6 +1087,8 @@ def run_with_calibration(args, frame_input, entry_frames, det_path, det, device,
             print("[calibration] 已保存：%s" % calibration_path)
             if args.calibrate_only:
                 return 0
+            if frame_input.manual_calibration:
+                angles = calibration.angles
         elif args.calibration_file or os.path.exists(calibration_path):
             calibration = load_calibration(calibration_path)
             print("[calibration] 已加载：%s" % calibration_path)
@@ -1042,6 +1099,12 @@ def run_with_calibration(args, frame_input, entry_frames, det_path, det, device,
         return 4
     except KeyboardInterrupt:
         return 0
+
+    if models is None:
+        models = load_full_frame_model(args)
+        if models is None:
+            return 3
+    det_path, det, device = models
 
     roi_path = resolve_path(args.roi_model)
     if not roi_path:

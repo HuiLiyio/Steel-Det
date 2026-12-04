@@ -49,7 +49,7 @@ def build_parser():
     p.add_argument("--no-window", action="store_true", help="不开窗口")
     p.add_argument("--tcp", action="store_true", help="RTSP 强制走 TCP")
     p.add_argument("--no-frame-timeout", type=float, default=config.NO_FRAME_TIMEOUT,
-                   help="启动后多少秒仍无帧则退出；0=不设上限")
+                   help="启动等待首帧或标定预览连续无帧的超时秒数，0 表示不限时")
     return p
 
 
@@ -70,7 +70,7 @@ def main():
         parser.error("DEFAULT_INPUT_MODE 必须为 camera 或 virtual")
     virtual_mode = args.input_mode == "virtual"
     if not virtual_mode and args.calibration_image:
-        parser.error("--calibration-image 仅用于 virtual 模式，camera 模式使用相机首帧")
+        parser.error("--calibration-image 仅用于 virtual 模式，camera 模式在预览中按 Enter 选帧")
     if not virtual_mode and any(hasattr(args, option) for option in
                                 ("virtual_path", "virtual_interval", "virtual_loop")):
         parser.error("--virtual-path、--virtual-interval 和 --virtual-loop 仅用于 virtual 模式")

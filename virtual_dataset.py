@@ -104,6 +104,7 @@ class VirtualInput:
 
     entry_frames = REPLAY_ENTRY_FRAMES
     reset_on_gap = False
+    manual_calibration = False
     summary_time_label = "模拟时间跨度"
 
     def __init__(self, args):

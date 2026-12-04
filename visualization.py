@@ -174,6 +174,39 @@ def fit_width(frame, width):
 # ======================================================================
 # 标定窗口
 # ======================================================================
+def select_live_calibration_frame(source, timeout, width):
+    """预览相机画面，按 Enter 返回当前显示帧的原图，取消时返回 None。"""
+    window = "Select calibration frame"
+    frame = None
+    last_frame_at = time.monotonic()
+    cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
+    try:
+        waiting = np.zeros((120, 560, 3), dtype=np.uint8)
+        put_text(waiting, "Waiting for camera | Esc/Q cancel", (12, 32))
+        cv2.imshow(window, waiting)
+        while source.is_running:
+            ok, image = source.read(timeout=0.03)
+            if ok and image is not None and image.size:
+                frame = image
+                last_frame_at = time.monotonic()
+                preview = fit_width(frame, width).copy()
+                put_text(preview, "Enter captures this frame | Esc/Q cancel", (12, 28))
+                cv2.imshow(window, preview)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (27, ord("q")) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+                return None
+            if timeout > 0 and time.monotonic() - last_frame_at >= timeout:
+                raise ValueError("相机标定预览连续 %g 秒未收到画面" % timeout)
+            if key in (10, 13) and frame is not None:
+                return frame.copy()
+        raise ValueError("相机在选取标定画面前停止取流")
+    finally:
+        try:
+            cv2.destroyWindow(window)
+        except cv2.error:
+            pass
+
+
 def draw_warning_lines(img, lines, platform, shift=(0, 0), colors=WARNING_COLORS, thickness=3):
     x0, y0 = shift
     left, top = max(0, math.ceil(platform.x1) - x0), max(0, math.ceil(platform.y1) - y0)
@@ -189,26 +222,36 @@ def draw_warning_lines(img, lines, platform, shift=(0, 0), colors=WARNING_COLORS
             cv2.line(area, start, end, color, thickness, cv2.LINE_8)
 
 
-def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
-                     project_line, validate_warnings, validate_rods):
-    """返回用户确认的警戒线角度和料杆位置点，取消时返回 None。"""
+def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
+                     project_line, validate_warnings, validate_rods, width=1100):
+    """显示标定预览，返回确认的锚点、警戒线角度和料杆点。"""
     h, w = frame.shape[:2]
-    left = max(0, math.floor(platform.x1) - 24)
-    top = max(0, math.floor(platform.y1) - 24)
-    right = min(w, math.ceil(platform.x2) + 24)
-    bottom = min(h, math.ceil(platform.y2) + 24)
+    left = max(0, math.floor(bounds.x1) - 24)
+    top = max(0, math.floor(bounds.y1) - 24)
+    right = min(w, math.ceil(bounds.x2) + 24)
+    bottom = min(h, math.ceil(bounds.y2) + 24)
     base = frame[top:bottom, left:right]
     header_height = 75
     widget = "Calibrate warning lines and rod points"
-    angles = list(initial_angles) if initial_angles is not None else [None, None]
+    manual = roller_anchors is None
+    marking_anchors = manual
+    roller_anchors = {} if manual else roller_anchors
+    angles = list(initial_angles) if initial_angles is not None and not manual else [None, None]
     rod_points = [None for _ in range(ROD_COUNT)]
     marking_rods = False
     active = 0
     message = ""
     mouse_point = None
 
+    def start_rods():
+        nonlocal marking_rods, active, message
+        if None not in angles and validate_warnings(roller_anchors, angles):
+            marking_rods, active, message = True, 0, ""
+        else:
+            message = "Set both directions with the left line to the left of the right line."
+
     def on_mouse(event, x, y, _flags, _userdata):
-        nonlocal active, message, mouse_point
+        nonlocal active, marking_anchors, message, mouse_point
         if event not in (cv2.EVENT_MOUSEMOVE, cv2.EVENT_LBUTTONDOWN):
             return
         if not (0 <= x < view_w and header_height <= y < header_height + view_h):
@@ -219,9 +262,18 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
         if event == cv2.EVENT_MOUSEMOVE:
             return
         point = mouse_point
+        if marking_anchors:
+            first, second = WARNING_ROLLERS
+            if active == 1 and point[0] <= roller_anchors[first][0]:
+                message = "Roller %d must be to the right of roller %d." % (second, first)
+                return
+            roller_anchors[WARNING_ROLLERS[active]] = point
+            marking_anchors, active = active == 0, 1 - active
+            message, mouse_point = "", None
+            return
         if marking_rods:
-            if not (platform.x1 <= point[0] <= platform.x2
-                    and platform.y1 <= point[1] <= platform.y2):
+            if not (bounds.x1 <= point[0] <= bounds.x2
+                    and bounds.y1 <= point[1] <= bounds.y2):
                 message = "Point must be inside the platform."
                 return
             rod_points[active] = point
@@ -230,7 +282,7 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
             if active + 1 < ROD_COUNT and rod_points[active + 1] is None:
                 active += 1
             return
-        ax, ay = roller_anchors[WARNING_ROLLERS[active] - 1]
+        ax, ay = roller_anchors[WARNING_ROLLERS[active]]
         dx, dy = point[0] - ax, point[1] - ay
         if abs(dy) < 1:
             message = "Choose another point above or below the anchor."
@@ -240,17 +292,19 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
         mouse_point = None
         if active == 0 and angles[1] is None:
             active = 1
+        if manual and None not in angles:
+            start_rods()
 
     def preview_line():
-        if marking_rods or mouse_point is None:
+        if marking_anchors or marking_rods or mouse_point is None:
             return None
-        ax, ay = roller_anchors[WARNING_ROLLERS[active] - 1]
+        ax, ay = roller_anchors[WARNING_ROLLERS[active]]
         dx, dy = mouse_point[0] - ax, mouse_point[1] - ay
         if abs(dy) < 1:
             return None
         return project_line(ax, ay, dx / dy)
 
-    view_h, view_w = fit_width(base, 1100).shape[:2]
+    view_h, view_w = fit_width(base, width).shape[:2]
     cv2.namedWindow(widget, cv2.WINDOW_AUTOSIZE)
     try:
         # HighGUI needs the window to have a displayed image before registration.
@@ -258,20 +312,24 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
         cv2.setMouseCallback(widget, on_mouse)
         while True:
             img = base.copy()
-            cv2.rectangle(img, (round(platform.x1 - left), round(platform.y1 - top)),
-                          (round(platform.x2 - left), round(platform.y2 - top)),
-                          (0, 200, 0), 2, cv2.LINE_AA)
-            for i, (x, y) in enumerate(roller_anchors, 1):
+            if not manual:
+                cv2.rectangle(img, (round(bounds.x1 - left), round(bounds.y1 - top)),
+                              (round(bounds.x2 - left), round(bounds.y2 - top)),
+                              (0, 200, 0), 2, cv2.LINE_AA)
+            for i, (x, y) in roller_anchors.items():
                 pt = round(x-left), round(y-top)
                 color = WARNING_COLORS[WARNING_ROLLERS.index(i)] if i in WARNING_ROLLERS else (220, 220, 220)
                 cv2.circle(img, pt, 5, color, -1)
                 put_text(img, str(i), (pt[0]+7, pt[1]+18), color, .68, 1)
-            lines = tuple(project_line(*roller_anchors[number - 1], math.tan(math.radians(angle)))
+            lines = tuple(project_line(*roller_anchors[number], math.tan(math.radians(angle)))
                           if angle is not None else None
                           for number, angle in zip(WARNING_ROLLERS, angles))
-            draw_warning_lines(img, lines, platform, (left, top))
+            draw_warning_lines(img, lines, bounds, (left, top))
             heading = np.full((header_height, view_w, 3), (29, 37, 49), dtype=np.uint8)
-            if marking_rods:
+            if marking_anchors:
+                instruction = "Click the top midpoint of roller %d | R reset | Q quit" % WARNING_ROLLERS[active]
+                values = []
+            elif marking_rods:
                 for i, point in enumerate(rod_points, 1):
                     if point is None:
                         continue
@@ -288,14 +346,15 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
                 values = ["Rod %d: %s" % (i, "set" if point is not None else "unset")
                           for i, point in enumerate(rod_points, 1)]
             else:
-                instruction = ("Roller %d: move to preview, click to set.  2/6 select  |  Enter next  |  "
-                               "R reset  |  Q quit" % WARNING_ROLLERS[active])
+                next_step = "B anchors" if manual else "Enter next"
+                instruction = ("Roller %d: move to preview, click to set.  2/6 select  |  %s  |  "
+                               "R reset  |  Q quit" % (WARNING_ROLLERS[active], next_step))
                 values = ["%d: %s" % (number, "%.2f deg" % angle if angle is not None else "unset")
                           for number, angle in zip(WARNING_ROLLERS, angles)]
             preview = preview_line()
             if preview is not None:
                 preview_color = (250, 250, 250)
-                draw_warning_lines(img, (preview,), platform, (left, top), (preview_color,), thickness=1)
+                draw_warning_lines(img, (preview,), bounds, (left, top), (preview_color,), thickness=1)
                 mx, my = mouse_point
                 cv2.drawMarker(img, (round(mx-left), round(my-top)), preview_color,
                                cv2.MARKER_CROSS, 13, 1, cv2.LINE_AA)
@@ -312,7 +371,11 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
                     return None
             except cv2.error:
                 return None
-            if marking_rods:
+            if marking_anchors:
+                if key == ord("r"):
+                    roller_anchors.clear()
+                    active, message, mouse_point = 0, "", None
+            elif marking_rods:
                 if ord("1") <= key <= ord("4"):
                     active = key - ord("1")
                 elif key == ord("b"):
@@ -322,17 +385,19 @@ def edit_calibration(frame, platform, roller_anchors, initial_angles, *,
                     active, message = 0, ""
                 elif key in (10, 13):
                     if all(point is not None for point in rod_points) and validate_rods(rod_points):
-                        return tuple(angles), tuple(rod_points)
-                    message = "Set four rod points inside the platform."
+                        return roller_anchors, tuple(angles), tuple(rod_points)
+                    message = "Set all four rod points."
+            elif key == ord("b") and manual:
+                roller_anchors.clear()
+                angles[:] = [None, None]
+                rod_points[:] = [None] * ROD_COUNT
+                marking_anchors, active, message, mouse_point = True, 0, "", None
             elif key in (ord("2"), ord("6")):
                 active = WARNING_ROLLERS.index(int(chr(key)))
             elif key == ord("r"):
                 angles[:], active, message = [None, None], 0, ""
-            elif key in (10, 13):
-                if None not in angles and validate_warnings(angles):
-                    marking_rods, active, message = True, 0, ""
-                else:
-                    message = "Set both directions and keep the lines ordered inside the platform."
+            elif key in (10, 13) and not manual:
+                start_rods()
     finally:
         try:
             cv2.destroyWindow(widget)
