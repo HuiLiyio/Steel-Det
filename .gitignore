@@ -2,4 +2,6 @@
 # datasets文件夹不在任何分支中被追踪
 /datasets/
 /docs/
+/Calibration.jpg/
+/Calibration.json/
 # test,没有任何内容被修改
