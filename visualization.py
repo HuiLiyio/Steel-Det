@@ -653,9 +653,8 @@ def render_frame(frame, updates, width, confirmed_strip=None):
             point = (round(x), round(y))
             cv2.circle(img, point, 5, color, -1, cv2.LINE_AA)
             put_text(img, CORNER_NAMES[cls], (point[0]+7, point[1]+19), color, .6, 1)
-    has_clearance_result = clearance is not None
-    danger = has_clearance_result and not clearance.safe
-    rod_warning = has_clearance_result and clearance.safe and sm.rod_shortage
+    danger = clearance is not None and not clearance.safe
+    rod_warning = clearance is not None and clearance.safe and sm.rod_shortage
     img = overlay_status(fit_width(img, width), sm.state, danger=danger, rod_warning=rod_warning)
     text = None
     if clearance is not None:

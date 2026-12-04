@@ -21,7 +21,7 @@ REPLAY_CAPTURE_INTERVAL = 3.0
 CAMERA_ENTRY_FRAMES = 3
 REPLAY_ENTRY_FRAMES = 1
 EXIT_MISS_FRAMES = 3
-STOP_FRAMES = 4  # 推理钢坯角点模型时，连续停稳的帧数设置
+STOP_FRAMES = 5  # 推理钢坯角点模型时，连续停稳的帧数设置
 STOP_TOLERANCE_PX = 5.0
 # OpenCV Win32 窗口标题不能可靠显示 Unicode，中文只绘制在窗口内容中。
 WINDOW_NAME = "Steel-Det | Monitor"
