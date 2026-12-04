@@ -492,22 +492,14 @@ def render_frame(frame, updates, width, confirmed_strip=None):
             point = (round(x), round(y))
             cv2.circle(img, point, 5, color, -1, cv2.LINE_AA)
             put_text(img, CORNER_NAMES[cls], (point[0]+7, point[1]+19), color, .6, 1)
-    has_clearance_result = clearance is not None
-    danger = has_clearance_result and not clearance.safe
-    rod_warning = has_clearance_result and clearance.safe and sm.rod_shortage
+    danger = clearance is not None and not clearance.safe
+    rod_warning = clearance is not None and clearance.safe and sm.rod_shortage
     img = overlay_status(fit_width(img, width), sm.state, danger=danger, rod_warning=rod_warning)
     text = None
     if clearance is not None:
         text = "L %s %.1f / %.1f     R %s %.1f / %.1f" % (
             "SAFE" if clearance.left_safe else "DANGER", clearance.left_point[0], clearance.left_limit,
             "SAFE" if clearance.right_safe else "DANGER", clearance.right_point[0], clearance.right_limit)
-        if clearance.safe:
-            if sm.covered_rods is None:
-                text += "     ROD POINTS NOT CALIBRATED"
-            else:
-                label = "ROD POINT COVERAGE LOW" if rod_warning else "ROD POINTS"
-                text += "     %s %d/%d (NEED %d)" % (
-                    label, sm.covered_rods, ROD_COUNT, MIN_COVERED_RODS)
     elif sm.state == 1:
         if sm.stop_streak < sm.stop_frames:
             text = "WAITING FOR STOP %d/%d" % (sm.stop_streak, sm.stop_frames)
@@ -532,14 +524,27 @@ def render_frame(frame, updates, width, confirmed_strip=None):
         "Billet #%d  State %d%s" % (update.track.billet_id, update.track.state,
                                     " (waiting)" if update.blocked and update.track.state == 1 else "")
         for update in updates)
-    lines = [text, status] if text is not None else [status]
+    white = (255, 255, 255)
+    lines = [(text, white)] if text is not None else []
+    checking_transfer = sm.state == 2 or first.previous_state == 2
+    if checking_transfer or (clearance is not None and clearance.safe):
+        if sm.covered_rods is None:
+            rod_text = "ROD COVERAGE NOT CHECKED" if checking_transfer else "ROD POINTS NOT CALIBRATED"
+            rod_color = white
+        else:
+            result = "LOW" if sm.rod_shortage else "OK"
+            rod_text = "ROD COVERAGE %s %d/%d (MIN %d)" % (
+                result, sm.covered_rods, ROD_COUNT, MIN_COVERED_RODS)
+            rod_color = (107, 119, 255) if sm.rod_shortage else (110, 242, 137)
+        lines.append((rod_text, rod_color))
+    lines.append((status, white))
     font, scale = cv2.FONT_HERSHEY_SIMPLEX, .56
-    panel_width = max(cv2.getTextSize(line, font, scale, 1)[0][0] for line in lines) + 20
+    panel_width = max(cv2.getTextSize(line, font, scale, 1)[0][0] for line, _ in lines) + 20
     top = max(0, img.shape[0] - 24 * len(lines) - 8)
     cv2.rectangle(img, (0, top), (panel_width, img.shape[0] - 1), (29, 37, 49), -1)
-    for i, line in enumerate(lines):
+    for i, (line, color) in enumerate(lines):
         cv2.putText(img, line, (10, top + 19 + i * 24), font, scale,
-                    (255, 255, 255), 1, cv2.LINE_AA)
+                    color, 1, cv2.LINE_AA)
     if strip is None or strip.shape[1] != img.shape[1]:
         strip = corner_preview(corners, img.shape[1], confirmed=sm.state == 2,
                                warning_lines=warning_lines)
