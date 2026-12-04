@@ -109,13 +109,15 @@ class VirtualInput:
 
     def __init__(self, args):
         self.args = args
-        self.force_calibration = bool(args.calibration_image)
+        self.force_calibration = bool(args.calibration_image or args.rod_calibration_image)
 
     def open(self):
         return open_virtual_source(self.args)
 
-    def calibration_reference(self, _open_source):
+    def calibration_reference(self, _open_source, kind="boundary"):
         requested = self.args.calibration_image or CALIBRATION_IMAGE
+        if kind == "rods" and self.args.rod_calibration_image:
+            requested = self.args.rod_calibration_image
         path = resolve_path(requested)
         if path is None:
             raise ValueError("找不到标定图：%s" % requested)

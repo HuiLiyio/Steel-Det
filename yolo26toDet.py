@@ -43,6 +43,7 @@ from config import (
 )
 from visualization import (
     DetectionView,
+    calibration_menu,
     edit_calibration,
     select_live_calibration_frame,
 )
@@ -230,15 +231,25 @@ def build_rod_points(platform, points):
 
 
 @dataclass(frozen=True)
+class RodCalibration:
+    """料杆标定结果及其独立参考图尺寸。"""
+
+    frame_size: tuple
+    points: tuple
+
+
+@dataclass(frozen=True)
 class Calibration:
     layout: RollerLayout
     angles: tuple
-    rod_points: tuple
+    rod_points: tuple | None
+    rod_frame_size: tuple | None = None
 
     def for_frame(self, frame_size, platform=None):
-        """按当前图像尺寸 frame_size（高, 宽）换算平台、轴辊和料杆点坐标。
+        """分别按边界和料杆参考图尺寸换算到当前画面。
 
-        没有保存平台框时使用检测阶段传入的 platform。宽高比不兼容时返回 (None, None)。
+        没有保存平台框时使用检测阶段传入的 platform。边界宽高比不兼容时返回 (None, None)；
+        料杆图宽高比不兼容时保留边界并返回空料杆点。
         """
         source_h, source_w = self.layout.frame_size
         height, width = frame_size
@@ -256,8 +267,36 @@ class Calibration:
         anchors = self.layout.warning_anchors
         if anchors is not None:
             anchors = tuple((x * scale, y * scale) for x, y in anchors)
-        points = tuple((x * scale, y * scale) for x, y in self.rod_points)
-        return RollerLayout(platform, rollers, frame_size, anchors), points
+        layout = RollerLayout(platform, rollers, frame_size, anchors)
+        if self.rod_points is None:
+            return layout, None
+        rod_source_h, rod_source_w = self.rod_frame_size or self.layout.frame_size
+        rod_scale = width / rod_source_w
+        if abs(height - rod_source_h * rod_scale) > 1:
+            return layout, None
+        points = tuple((x * rod_scale, y * rod_scale) for x, y in self.rod_points)
+        return layout, points
+
+
+@dataclass
+class CalibrationProgress:
+    """可分别保存的左右边界和料杆标定进度。"""
+
+    boundary: Calibration | None = None
+    rods: RodCalibration | None = None
+    boundary_image: str | None = None
+    rod_image: str | None = None
+
+    @property
+    def complete(self):
+        return self.boundary is not None and self.rods is not None
+
+    def as_calibration(self):
+        if self.boundary is None:
+            return None
+        points = self.rods.points if self.rods is not None else None
+        frame_size = self.rods.frame_size if self.rods is not None else None
+        return Calibration(self.boundary.layout, self.boundary.angles, points, frame_size)
 
 
 @dataclass(frozen=True)
@@ -802,11 +841,11 @@ def warmup_model(model, imgsz, device):
 # ======================================================================
 # 标定
 # ======================================================================
-def calibrate_geometry(frame, layout, initial_angles=None, width=1100):
-    """在 frame 上标定警戒线和料杆点，layout 为 None 时手动点选锚点。
+def calibrate_geometry(frame, layout, initial_angles=None, width=1100, mode="all"):
+    """在独立参考图上执行 all、boundary 或 rods 标定，取消时返回 None。
 
-    initial_angles 为已有布局的初始警戒线角度，width 为预览宽度。
-    用户确认后返回 Calibration，取消时返回 None。
+    layout 为 None 时手动点选锚点或使用整图范围。边界模式返回 Calibration，
+    料杆模式返回带独立图片尺寸的 RodCalibration。
     """
     frame_size = frame.shape[:2]
     bounds = (layout or RollerLayout(None, (), frame_size)).bounds
@@ -821,11 +860,13 @@ def calibrate_geometry(frame, layout, initial_angles=None, width=1100):
         project_line=lambda x, y, slope: clip_platform_line(x, y, slope, bounds),
         validate_warnings=lambda anchors, angles: build_warning_lines(layout_for_anchors(anchors), angles) is not None,
         validate_rods=lambda points: build_rod_points(bounds, points) is not None,
-        width=width,
+        width=width, mode=mode,
     )
     if geometry is None:
         return None
     anchors, angles, rod_points = geometry
+    if mode == "rods":
+        return RodCalibration(frame_size, rod_points)
     return Calibration(layout_for_anchors(anchors), angles, rod_points)
 
 
@@ -861,15 +902,15 @@ class CameraInput:
         """用已保存的相机参数打开 RTSP 取流，返回 (帧源, 退出码)。"""
         return open_camera_source(self.args)
 
-    def calibration_reference(self, open_source):
-        """通过 open_source 打开或复用取流，等用户按 Enter 选帧。
+    def calibration_reference(self, open_source, kind="boundary"):
+        """通过 open_source 打开或复用取流，为指定标定项独立选帧。
 
         返回 (参考数据, 退出码)，参考数据包含图像、空文件路径和诊断名称。取流失败时传回原退出码。
         """
         source, status = open_source()
         if source is None:
             return None, status
-        frame = select_live_calibration_frame(source, self.args.no_frame_timeout, self.args.width)
+        frame = select_live_calibration_frame(source, self.args.no_frame_timeout, self.args.width, kind)
         if frame is None:
             print("[info] 标定取消")
             return None, 0
@@ -889,17 +930,11 @@ class CameraInput:
         return time.perf_counter() - started
 
 
-def save_calibration(path, image_path, calibration):
-    """将标定数据 calibration 写入 path 指定的 JSON 文件。
-
-    image_path 为可选的标定图路径，保存为相对路径。写完临时文件后原子替换目标文件。
-    """
-    directory = os.path.dirname(path)
+def _boundary_json(calibration, image_path, directory):
     data = {
         "image": os.path.relpath(image_path, directory) if image_path is not None else None,
         "frame_size": calibration.layout.frame_size,
         "roller_angles": calibration.angles,
-        "rod_points": calibration.rod_points,
     }
     if calibration.layout.platform is not None:
         data["platform"] = asdict(calibration.layout.platform)
@@ -907,36 +942,60 @@ def save_calibration(path, image_path, calibration):
         data["rollers"] = [asdict(box) for box in calibration.layout.rollers]
     else:
         data["warning_anchors"] = calibration.layout.warning_anchors
-    with tempfile.NamedTemporaryFile("w", dir=directory, encoding="utf-8",
-                                     prefix=".calibration-", delete=False) as output:
-        temp_path = output.name
-        try:
+    return data
+
+
+def _write_calibration_json(path, data):
+    """先关闭临时文件再原子替换，写入失败时保留原文件并清理临时文件。"""
+    directory = os.path.dirname(path)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=directory, encoding="utf-8",
+                                         prefix=".calibration-", delete=False) as output:
+            temp_path = output.name
             json.dump(data, output, indent=2, allow_nan=False)
             output.write("\n")
-            output.close()
-            os.replace(temp_path, path)
-        finally:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
-def load_calibration(path):
-    """读取 path 指定的 JSON，校验平台、轴辊、警戒线与料杆点后返回 Calibration。"""
-    with open(path, encoding="utf-8") as source:
-        data = json.load(source)
+def save_calibration(path, image_path, calibration):
+    """按旧版单图标定格式保存完整结果，保留给既有调用方。"""
+    data = _boundary_json(calibration, image_path, os.path.dirname(path))
+    data["rod_points"] = calibration.rod_points
+    _write_calibration_json(path, data)
+
+
+def save_calibration_progress(path, progress):
+    """分别保存边界和料杆结果，允许只完成其中一项。"""
+    directory = os.path.dirname(path)
+    data = {"version": 2, "boundary": None, "rods": None}
+    if progress.boundary is not None:
+        data["boundary"] = _boundary_json(progress.boundary, progress.boundary_image, directory)
+    if progress.rods is not None:
+        data["rods"] = {
+            "image": (os.path.relpath(progress.rod_image, directory)
+                      if progress.rod_image is not None else None),
+            "frame_size": progress.rods.frame_size,
+            "rod_points": progress.rods.points,
+        }
+    _write_calibration_json(path, data)
+
+
+def _stored_image(data, directory):
+    image = data.get("image")
+    return os.path.abspath(os.path.join(directory, image)) if image else None
+
+
+def _parse_boundary(data, path):
     try:
-        if "rod_points" not in data:
-            if "rod_axes" in data:
-                raise ValueError("检测到旧版 rod_axes，请重新标定料杆位置点")
-            raise ValueError("缺少 rod_points，请重新标定料杆位置点")
         frame_size = tuple(data["frame_size"])
         manual = "warning_anchors" in data
         platform = None if manual and "platform" not in data else Box(**data["platform"])
         rollers = [] if manual else [Box(**entry) for entry in data["rollers"]]
         angles = tuple(float(angle) for angle in data["roller_angles"])
-        points = tuple(tuple(float(v) for v in point) for point in data["rod_points"])
-        if len(points) != ROD_COUNT or any(len(point) != 2 for point in points):
-            raise ValueError("需要四根料杆，每根一个原图坐标点")
         if len(angles) != 2 or not all(-90 < angle < 90 for angle in angles):
             raise ValueError("需要两个 (-90, 90) 内的轴辊角度")
         height, width = frame_size
@@ -946,8 +1005,6 @@ def load_calibration(path):
                 or not all(0 <= box.x1 < box.x2 <= width and 0 <= box.y1 < box.y2 <= height
                            for box in boxes)):
             raise ValueError("平台或轴辊框超出标定图")
-        if not all(0 <= x < width and 0 <= y < height for x, y in points):
-            raise ValueError("料杆标定点超出标定图")
         if manual:
             anchors = tuple(tuple(float(v) for v in point) for point in data["warning_anchors"])
             layout = RollerLayout(platform, (), frame_size, anchors)
@@ -959,13 +1016,62 @@ def load_calibration(path):
                 raise ValueError("需要按从左到右顺序提供标定范围内的两个警戒线锚点")
         else:
             layout = find_roller_layout({CLS_ROLLER: rollers}, platform, frame_size)
-            bounds = platform
-        rod_points = build_rod_points(bounds, points)
     except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError("标定文件无效：%s" % exc) from exc
-    if layout is None or build_warning_lines(layout, angles) is None or rod_points is None:
-        raise ValueError("标定图尺寸、警戒线或料杆点无效：%s" % path)
-    return Calibration(layout, angles, rod_points)
+        raise ValueError("边界标定无效：%s" % exc) from exc
+    if layout is None or build_warning_lines(layout, angles) is None:
+        raise ValueError("标定图尺寸或警戒线无效：%s" % path)
+    return Calibration(layout, angles, None)
+
+
+def _parse_rods(data, path, bounds=None):
+    try:
+        if "rod_points" not in data:
+            if "rod_axes" in data:
+                raise ValueError("检测到旧版 rod_axes，请重新标定料杆位置点")
+            raise ValueError("缺少 rod_points，请重新标定料杆位置点")
+        frame_size = tuple(data["frame_size"])
+        points = tuple(tuple(float(v) for v in point) for point in data["rod_points"])
+        if len(points) != ROD_COUNT or any(len(point) != 2 for point in points):
+            raise ValueError("需要四根料杆，每根一个原图坐标点")
+        height, width = frame_size
+        if not all(0 <= x < width and 0 <= y < height for x, y in points):
+            raise ValueError("料杆标定点超出标定图")
+        if bounds is None:
+            bounds = Box(0, 0, width, height, 0.0, CLS_PLATFORM)
+        points = build_rod_points(bounds, points)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("料杆标定无效：%s" % exc) from exc
+    if points is None:
+        raise ValueError("料杆位置点无效：%s" % path)
+    return RodCalibration(frame_size, points)
+
+
+def load_calibration_progress(path):
+    """读取新版分项进度，或把旧版单图文件转换成同一结构。"""
+    with open(path, encoding="utf-8") as source:
+        data = json.load(source)
+    directory = os.path.dirname(path)
+    if "boundary" in data or "rods" in data:
+        boundary_data = data.get("boundary")
+        rod_data = data.get("rods")
+        boundary = _parse_boundary(boundary_data, path) if boundary_data is not None else None
+        rods = _parse_rods(rod_data, path) if rod_data is not None else None
+        return CalibrationProgress(
+            boundary, rods,
+            _stored_image(boundary_data, directory) if boundary_data is not None else None,
+            _stored_image(rod_data, directory) if rod_data is not None else None)
+    boundary = _parse_boundary(data, path)
+    rods = _parse_rods(data, path, boundary.layout.bounds)
+    image = _stored_image(data, directory)
+    return CalibrationProgress(boundary, rods, image, image)
+
+
+def load_calibration(path):
+    """读取可运行的边界结果；料杆结果可随后通过分项标定补齐。"""
+    calibration = load_calibration_progress(path).as_calibration()
+    if calibration is None:
+        raise ValueError("尚未完成左右边界标定：%s" % path)
+    return calibration
 
 
 # ======================================================================
@@ -1067,28 +1173,52 @@ def run_with_calibration(args, frame_input, entry_frames, models, source_cleanup
     calibration = None
     angles = args.roller_angles
     try:
+        progress = (load_calibration_progress(calibration_path)
+                    if os.path.exists(calibration_path) else CalibrationProgress())
+        calibration = progress.as_calibration()
         interactive = args.calibrate_only or frame_input.force_calibration or (
-            not args.no_window and not os.path.exists(calibration_path))
+            not args.no_window and not progress.complete)
         if interactive:
-            reference_data, status = frame_input.calibration_reference(open_source)
-            if reference_data is None:
-                return status
-            reference, image_path, reference_name = reference_data
-            if frame_input.manual_calibration:
-                calibration = calibrate_geometry(reference, None, width=args.width)
-            else:
-                _, det, device = models
-                layout = detect_calibration_layout(reference, args, det, device, reference_name)
-                calibration = calibrate_geometry(reference, layout, angles)
-            if calibration is None:
-                print("[info] 标定取消")
-                return 0
-            save_calibration(calibration_path, image_path, calibration)
-            print("[calibration] 已保存：%s" % calibration_path)
+            finish_label = "完成标定并退出" if args.calibrate_only else "完成标定并继续"
+            boundary_recalibrated = False
+            while True:
+                action = calibration_menu(progress.boundary is not None, progress.rods is not None,
+                                          finish_label)
+                if action is None:
+                    print("[info] 标定已取消，已完成项目的进度已保存")
+                    return 0
+                if action == "finish":
+                    calibration = progress.as_calibration()
+                    if angles is None or boundary_recalibrated:
+                        angles = calibration.angles
+                    break
+
+                reference_data, status = frame_input.calibration_reference(open_source, action)
+                if reference_data is None:
+                    if status:
+                        return status
+                    continue
+                reference, image_path, reference_name = reference_data
+                layout = None
+                if not frame_input.manual_calibration:
+                    _, det, device = models
+                    layout = detect_calibration_layout(reference, args, det, device, reference_name)
+                result = calibrate_geometry(reference, layout, angles, width=args.width, mode=action)
+                if result is None:
+                    continue
+                if action == "boundary":
+                    progress.boundary = result
+                    progress.boundary_image = image_path
+                    boundary_recalibrated = True
+                    item_name = "左右边界"
+                else:
+                    progress.rods = result
+                    progress.rod_image = image_path
+                    item_name = "料杆位置"
+                save_calibration_progress(calibration_path, progress)
+                print("[calibration] %s已保存：%s" % (item_name, calibration_path))
             if args.calibrate_only:
                 return 0
-            if frame_input.manual_calibration:
-                angles = calibration.angles
         elif args.calibration_file or os.path.exists(calibration_path):
             calibration = load_calibration(calibration_path)
             print("[calibration] 已加载：%s" % calibration_path)
