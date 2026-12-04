@@ -41,6 +41,26 @@ def get_font(size):
     return _FONT_CACHE[size]
 
 
+def _text_bbox(font, text):
+    """兼容新旧 Pillow，返回文字边界框。"""
+    if hasattr(font, "getbbox"):
+        return font.getbbox(text)
+    return (0, 0) + font.getsize(text)
+
+
+def _display_font(scale):
+    """把原 OpenCV 字体缩放参数换算成 Pillow 字号。"""
+    return get_font(max(12, int(round(30 * scale))))
+
+
+def _text_size(text, scale):
+    """测量画面文字宽度，供底板尺寸计算使用。"""
+    if not _FONT_PATH:
+        return cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0]
+    box = _text_bbox(_display_font(scale), text)
+    return box[2] - box[0], box[3] - box[1]
+
+
 def _status_texts(state, danger=False, rod_warning=False):
     if rod_warning:
         return (("危险", "状态%d · 料杆覆盖不足" % state) if _FONT_PATH
@@ -80,8 +100,8 @@ def build_status_label(state, danger=False, rod_warning=False):
     main_font = get_font(46)
     sub_font = get_font(19)
     pad = 14
-    main_box = main_font.getbbox(main)
-    sub_box = sub_font.getbbox(sub)
+    main_box = _text_bbox(main_font, main)
+    sub_box = _text_bbox(sub_font, sub)
     main_w, main_h = main_box[2] - main_box[0], main_box[3] - main_box[1]
     sub_w, sub_h = sub_box[2] - sub_box[0], sub_box[3] - sub_box[1]
     w = max(max(main_w, sub_w) + pad * 2, 190)
@@ -89,7 +109,10 @@ def build_status_label(state, danger=False, rod_warning=False):
 
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([0, 0, w - 1, h - 1], radius=12, fill=bg + (215,))
+    if hasattr(draw, "rounded_rectangle"):
+        draw.rounded_rectangle([0, 0, w - 1, h - 1], radius=12, fill=bg + (215,))
+    else:
+        draw.rectangle([0, 0, w - 1, h - 1], fill=bg + (215,))
     draw.text((pad - main_box[0], pad - main_box[1]), main, font=main_font, fill=fg + (255,))
     draw.text((pad - sub_box[0], pad * 2 + main_h - sub_box[1]), sub,
               font=sub_font, fill=(255, 255, 255, 235))
@@ -118,10 +141,38 @@ def overlay_status(frame, state, danger=False, rod_warning=False):
 # 检测框和状态 0→1 证据帧
 # ======================================================================
 def put_text(img, text, org, color=(255, 255, 255), scale=0.62, thickness=2):
-    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0),
-                thickness + 3, cv2.LINE_AA)
-    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color,
-                thickness, cv2.LINE_AA)
+    """在 OpenCV 图像上绘制文字，找到中文字体时使用 Pillow。"""
+    text = str(text)
+    if not text:
+        return
+    if not _FONT_PATH:
+        # 保留无中文字体环境下的原行为，避免 Pillow 默认字体遇到中文报错。
+        cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0),
+                    thickness + 3, cv2.LINE_AA)
+        cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color,
+                    thickness, cv2.LINE_AA)
+        return
+
+    font = _display_font(scale)
+    box = _text_bbox(font, text)
+    ascent, descent = font.getmetrics()
+    x, y = (int(round(v)) for v in org)
+    pad = max(2, thickness + 1)
+    left, top = max(0, x - pad), max(0, y - ascent - pad)
+    right = min(img.shape[1], x + box[2] - box[0] + pad + 1)
+    bottom = min(img.shape[0], y + descent + pad + 1)
+    if left >= right or top >= bottom:
+        return
+
+    # 仅转换文字附近的小区域，避免每处文字都复制整帧。
+    # 通道顺序无需转换：Pillow 只负责绘制，写回后仍由 OpenCV 按 BGR 显示。
+    roi = img[top:bottom, left:right]
+    pil = Image.fromarray(roi)
+    draw = ImageDraw.Draw(pil)
+    draw.text((x - left, y - ascent - top), text, font=font,
+              fill=tuple(int(v) for v in color), stroke_width=max(1, thickness),
+              stroke_fill=(0, 0, 0))
+    roi[:] = np.asarray(pil)
 
 
 def draw_box(img, box, color, label=None, thickness=2):
@@ -139,15 +190,15 @@ def annotate_entry(frame, billet, platform):
     h, w = img.shape[:2]
     s = max(0.8, min(2.6, w / 1000.0))
 
-    draw_box(img, platform, (0, 200, 0), "platform 2  %.2f" % platform.conf,
+    draw_box(img, platform, (0, 200, 0), "上平台 2  %.2f" % platform.conf,
              max(2, int(round(2 * s))))
-    draw_box(img, billet, (255, 120, 0), "billet 0  %.2f" % billet.conf,
+    draw_box(img, billet, (255, 120, 0), "钢坯 0  %.2f" % billet.conf,
              max(2, int(round(2 * s))))
 
     lines = [
-        "STATE 0 -> 1   billet.x1=%.1f > platform.x1=%.1f" % (
+        "状态 0 -> 1   billet.x1=%.1f > platform.x1=%.1f" % (
             billet.x1, platform.x1),
-        "billet=(%.0f,%.0f)-(%.0f,%.0f)   platform=(%.0f,%.0f)-(%.0f,%.0f)" % (
+        "钢坯=(%.0f,%.0f)-(%.0f,%.0f)   平台=(%.0f,%.0f)-(%.0f,%.0f)" % (
             billet.x1, billet.y1, billet.x2, billet.y2,
             platform.x1, platform.y1, platform.x2, platform.y2),
     ]
@@ -176,15 +227,17 @@ def fit_width(frame, width):
 # ======================================================================
 # 标定窗口
 # ======================================================================
-def select_live_calibration_frame(source, timeout, width):
+def select_live_calibration_frame(source, timeout, width, kind="boundary"):
     """预览相机画面，按 Enter 返回当前显示帧的原图，取消时返回 None。"""
-    window = "Select calibration frame"
+    task = "料杆位置" if kind == "rods" else "左右边界"
+    window = "Steel-Det | Select Frame"
     frame = None
     last_frame_at = time.monotonic()
+    window_was_visible = False
     cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
     try:
         waiting = np.zeros((120, 560, 3), dtype=np.uint8)
-        put_text(waiting, "Waiting for camera | Esc/Q cancel", (12, 32))
+        put_text(waiting, "%s标定：等待相机画面 | Esc/Q 取消" % task, (12, 32))
         cv2.imshow(window, waiting)
         while source.is_running:
             ok, image = source.read(timeout=0.03)
@@ -192,10 +245,20 @@ def select_live_calibration_frame(source, timeout, width):
                 frame = image
                 last_frame_at = time.monotonic()
                 preview = fit_width(frame, width).copy()
-                put_text(preview, "Enter captures this frame | Esc/Q cancel", (12, 28))
+                put_text(preview, "%s标定：Enter 选取当前画面 | Esc/Q 取消" % task, (12, 28))
                 cv2.imshow(window, preview)
             key = cv2.waitKey(1) & 0xFF
-            if key in (27, ord("q")) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+            key_char = chr(key).lower() if key != 0xFF else ""
+            if key == 27 or key_char == "q":
+                return None
+            try:
+                visible = cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE)
+                if visible > 0:
+                    window_was_visible = True
+                # 启动时可能暂时返回 -1；一旦曾正常显示，之后的 0/-1 才表示关闭。
+                elif visible == 0 or window_was_visible:
+                    return None
+            except cv2.error:
                 return None
             if timeout > 0 and time.monotonic() - last_frame_at >= timeout:
                 raise ValueError("相机标定预览连续 %g 秒未收到画面" % timeout)
@@ -224,9 +287,91 @@ def draw_warning_lines(img, lines, platform, shift=(0, 0), colors=WARNING_COLORS
             cv2.line(area, start, end, color, thickness, cv2.LINE_8)
 
 
+def calibration_menu(boundary_done, rods_done, finish_label="完成标定并继续"):
+    """显示分项标定菜单，返回 boundary、rods、finish，取消时返回 None。"""
+    widget = "Steel-Det | Calibration Menu"
+    buttons = (
+        ("boundary", (40, 125, 640, 185), "1. 标定左右边界", boundary_done),
+        ("rods", (40, 205, 640, 265), "2. 标定料杆位置", rods_done),
+    )
+    finish_rect = (40, 305, 640, 365)
+    selection = None
+    message = ""
+    window_was_visible = False
+
+    def on_mouse(event, x, y, _flags, _userdata):
+        nonlocal selection
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        for action, rect, _title, _done in buttons:
+            x1, y1, x2, y2 = rect
+            if x1 <= x < x2 and y1 <= y < y2:
+                selection = action
+                return
+        x1, y1, x2, y2 = finish_rect
+        if x1 <= x < x2 and y1 <= y < y2:
+            selection = "finish"
+
+    cv2.namedWindow(widget, cv2.WINDOW_AUTOSIZE)
+    try:
+        cv2.imshow(widget, np.zeros((430, 680, 3), dtype=np.uint8))
+        cv2.setMouseCallback(widget, on_mouse)
+        while True:
+            canvas = np.full((430, 680, 3), (31, 38, 48), dtype=np.uint8)
+            put_text(canvas, "钢坯检测标定", (36, 52), (245, 245, 245), .9, 2)
+            put_text(canvas, "两项可分别选图、独立完成，进度会自动保存", (38, 88),
+                     (190, 200, 210), .52, 1)
+            if message:
+                put_text(canvas, message, (38, 113), (80, 180, 255), .5, 1)
+            for action, rect, title, done in buttons:
+                x1, y1, x2, y2 = rect
+                color = (70, 125, 70) if done else (100, 82, 45)
+                cv2.rectangle(canvas, (x1, y1), (x2, y2), color, -1, cv2.LINE_AA)
+                put_text(canvas, title, (x1 + 20, y1 + 39), (255, 255, 255), .65, 1)
+                put_text(canvas, "已完成" if done else "未完成", (x2 - 115, y1 + 38),
+                         (170, 240, 170) if done else (220, 220, 220), .52, 1)
+            ready = boundary_done and rods_done
+            color = (65, 120, 65) if ready else (75, 75, 75)
+            cv2.rectangle(canvas, finish_rect[:2], finish_rect[2:], color, -1, cv2.LINE_AA)
+            put_text(canvas, "3. " + finish_label, (60, 344), (255, 255, 255), .65, 1)
+            put_text(canvas, "1/2 选择 | Enter 完成 | Q/Esc 退出", (40, 407),
+                     (190, 200, 210), .52, 1)
+            cv2.imshow(widget, canvas)
+            key = cv2.waitKey(30) & 0xFF
+            key_char = chr(key).lower() if key != 0xFF else ""
+            if key == 27 or key_char == "q":
+                return None
+            if key == ord("1"):
+                selection = "boundary"
+            elif key == ord("2"):
+                selection = "rods"
+            elif key in (10, 13):
+                selection = "finish"
+            try:
+                visible = cv2.getWindowProperty(widget, cv2.WND_PROP_VISIBLE)
+                if visible > 0:
+                    window_was_visible = True
+                elif visible == 0 or window_was_visible:
+                    return None
+            except cv2.error:
+                return None
+            if selection == "finish" and not ready:
+                message = "请先完成左右边界和料杆位置标定"
+                selection = None
+            elif selection is not None:
+                return selection
+    finally:
+        try:
+            cv2.destroyWindow(widget)
+        except cv2.error:
+            pass
+
+
 def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
-                     project_line, validate_warnings, validate_rods, width=1100):
-    """显示标定预览，返回确认的锚点、警戒线角度和料杆点。"""
+                     project_line, validate_warnings, validate_rods, width=1100, mode="all"):
+    """显示标定预览，mode 为 all、boundary 或 rods，返回对应点选结果。"""
+    if mode not in ("all", "boundary", "rods"):
+        raise ValueError("未知标定模式：%s" % mode)
     h, w = frame.shape[:2]
     left = max(0, math.floor(bounds.x1) - 24)
     top = max(0, math.floor(bounds.y1) - 24)
@@ -234,23 +379,26 @@ def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
     bottom = min(h, math.ceil(bounds.y2) + 24)
     base = frame[top:bottom, left:right]
     header_height = 75
-    widget = "Calibrate warning lines and rod points"
+    widget = "Steel-Det | Calibration"
     manual = roller_anchors is None
-    marking_anchors = manual
+    marking_anchors = manual and mode != "rods"
     roller_anchors = {} if manual else roller_anchors
     angles = list(initial_angles) if initial_angles is not None and not manual else [None, None]
     rod_points = [None for _ in range(ROD_COUNT)]
-    marking_rods = False
+    marking_rods = mode == "rods"
+    completed = False
     active = 0
     message = ""
     mouse_point = None
 
-    def start_rods():
-        nonlocal marking_rods, active, message
-        if None not in angles and validate_warnings(roller_anchors, angles):
-            marking_rods, active, message = True, 0, ""
+    def finish_directions():
+        nonlocal marking_rods, completed, active, message
+        if None in angles or not validate_warnings(roller_anchors, angles):
+            message = "请设置两条方向线，并确保左警戒线位于右警戒线左侧。"
+        elif mode == "boundary":
+            completed = True
         else:
-            message = "Set both directions with the left line to the left of the right line."
+            marking_rods, active, message = True, 0, ""
 
     def on_mouse(event, x, y, _flags, _userdata):
         nonlocal active, marking_anchors, message, mouse_point
@@ -267,7 +415,7 @@ def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
         if marking_anchors:
             first, second = WARNING_ROLLERS
             if active == 1 and point[0] <= roller_anchors[first][0]:
-                message = "Roller %d must be to the right of roller %d." % (second, first)
+                message = "第%d根轴辊必须位于第%d根轴辊右侧。" % (second, first)
                 return
             roller_anchors[WARNING_ROLLERS[active]] = point
             marking_anchors, active = active == 0, 1 - active
@@ -276,7 +424,7 @@ def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
         if marking_rods:
             if not (bounds.x1 <= point[0] <= bounds.x2
                     and bounds.y1 <= point[1] <= bounds.y2):
-                message = "Point must be inside the platform."
+                message = "位置点必须位于平台范围内。"
                 return
             rod_points[active] = point
             message = ""
@@ -287,15 +435,17 @@ def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
         ax, ay = roller_anchors[WARNING_ROLLERS[active]]
         dx, dy = point[0] - ax, point[1] - ay
         if abs(dy) < 1:
-            message = "Choose another point above or below the anchor."
+            message = "请在锚点上方或下方另选一点。"
             return
+        was_complete = None not in angles
         angles[active] = math.degrees(math.atan(dx / dy))
         message = ""
         mouse_point = None
         if active == 0 and angles[1] is None:
             active = 1
-        if manual and None not in angles:
-            start_rods()
+        # 只有首次补全两条方向线时自动前进；返回修改时允许连续调整两线。
+        if manual and not was_complete and None not in angles:
+            finish_directions()
 
     def preview_line():
         if marking_anchors or marking_rods or mouse_point is None:
@@ -307,12 +457,15 @@ def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
         return project_line(ax, ay, dx / dy)
 
     view_h, view_w = fit_width(base, width).shape[:2]
+    window_was_visible = False
     cv2.namedWindow(widget, cv2.WINDOW_AUTOSIZE)
     try:
         # HighGUI needs the window to have a displayed image before registration.
         cv2.imshow(widget, np.zeros((view_h + header_height, view_w, 3), dtype=np.uint8))
         cv2.setMouseCallback(widget, on_mouse)
         while True:
+            if completed:
+                return roller_anchors, tuple(angles), None
             img = base.copy()
             if not manual:
                 cv2.rectangle(img, (round(bounds.x1 - left), round(bounds.y1 - top)),
@@ -329,7 +482,7 @@ def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
             draw_warning_lines(img, lines, bounds, (left, top))
             heading = np.full((header_height, view_w, 3), (29, 37, 49), dtype=np.uint8)
             if marking_anchors:
-                instruction = "Click the top midpoint of roller %d | R reset | Q quit" % WARNING_ROLLERS[active]
+                instruction = "点击第%d根轴辊的上边中点 | R 重置 | Q 退出" % WARNING_ROLLERS[active]
                 values = []
             elif marking_rods:
                 for i, point in enumerate(rod_points, 1):
@@ -338,20 +491,24 @@ def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
                     x, y = point
                     px, py = round(x - left), round(y - top)
                     cv2.circle(img, (px, py), 5, ROD_COLOR, -1, cv2.LINE_AA)
-                    put_text(img, "Rod %d" % i, (px + 8, py + 14), ROD_COLOR, .58, 1)
+                    put_text(img, "料杆 %d" % i, (px + 8, py + 14), ROD_COLOR, .58, 1)
                 if mouse_point is not None:
                     mx, my = mouse_point
                     cv2.drawMarker(img, (round(mx - left), round(my - top)), (250, 250, 250),
                                    cv2.MARKER_CROSS, 13, 1, cv2.LINE_AA)
-                instruction = ("Rod %d: click one point on the rod.  "
-                               "1-4 select | Enter save | B back | R reset | Q quit" % (active + 1))
-                values = ["Rod %d: %s" % (i, "set" if point is not None else "unset")
+                back_key = " | B 返回" if mode == "all" else ""
+                instruction = ("料杆%d：点击料杆上的一点。  1-4 选择 | Enter 保存%s | "
+                               "R 重置 | Q 退出" % (active + 1, back_key))
+                values = ["料杆%d：%s" % (i, "已设置" if point is not None else "未设置")
                           for i, point in enumerate(rod_points, 1)]
             else:
-                next_step = "B anchors" if manual else "Enter next"
-                instruction = ("Roller %d: move to preview, click to set.  2/6 select  |  %s  |  "
-                               "R reset  |  Q quit" % (WARNING_ROLLERS[active], next_step))
-                values = ["%d: %s" % (number, "%.2f deg" % angle if angle is not None else "unset")
+                if mode == "boundary":
+                    next_step = "Enter 保存 | B 返回锚点" if manual else "Enter 保存"
+                else:
+                    next_step = "Enter 下一步 | B 返回锚点" if manual else "Enter 下一步"
+                instruction = ("轴辊%d：移动鼠标预览，点击确认方向。2/6 选择 | %s | "
+                               "R 重置 | Q 退出" % (WARNING_ROLLERS[active], next_step))
+                values = ["%d：%s" % (number, "%.2f°" % angle if angle is not None else "未设置")
                           for number, angle in zip(WARNING_ROLLERS, angles)]
             preview = preview_line()
             if preview is not None:
@@ -360,46 +517,51 @@ def edit_calibration(frame, bounds, roller_anchors, initial_angles, *,
                 mx, my = mouse_point
                 cv2.drawMarker(img, (round(mx-left), round(my-top)), preview_color,
                                cv2.MARKER_CROSS, 13, 1, cv2.LINE_AA)
-            cv2.putText(heading, instruction, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, .52,
-                        (245, 245, 245), 1, cv2.LINE_AA)
-            cv2.putText(heading, "    ".join(values) + "    " + message, (10, 51),
-                        cv2.FONT_HERSHEY_SIMPLEX, .54, (245, 245, 245), 1, cv2.LINE_AA)
+            put_text(heading, instruction, (10, 22), (245, 245, 245), .52, 1)
+            put_text(heading, "    ".join(values) + "    " + message, (10, 51),
+                     (245, 245, 245), .54, 1)
             cv2.imshow(widget, np.vstack((heading, fit_width(img, view_w))))
             key = cv2.waitKey(30) & 0xFF
-            if key in (27, ord("q")):
+            key_char = chr(key).lower() if key != 0xFF else ""
+            if key == 27 or key_char == "q":
                 return None
             try:
-                if cv2.getWindowProperty(widget, cv2.WND_PROP_VISIBLE) == 0:
+                visible = cv2.getWindowProperty(widget, cv2.WND_PROP_VISIBLE)
+                if visible > 0:
+                    window_was_visible = True
+                elif visible == 0 or window_was_visible:
                     return None
             except cv2.error:
                 return None
             if marking_anchors:
-                if key == ord("r"):
+                if key_char == "r":
                     roller_anchors.clear()
+                    angles[:] = [None, None]
+                    rod_points[:] = [None] * ROD_COUNT
                     active, message, mouse_point = 0, "", None
             elif marking_rods:
                 if ord("1") <= key <= ord("4"):
                     active = key - ord("1")
-                elif key == ord("b"):
-                    marking_rods, active, message = False, 0, ""
-                elif key == ord("r"):
+                elif key_char == "b" and mode == "all":
+                    marking_rods, active, message, mouse_point = False, 0, "", None
+                elif key_char == "r":
                     rod_points[:] = [None] * ROD_COUNT
-                    active, message = 0, ""
+                    active, message, mouse_point = 0, "", None
                 elif key in (10, 13):
                     if all(point is not None for point in rod_points) and validate_rods(rod_points):
                         return roller_anchors, tuple(angles), tuple(rod_points)
-                    message = "Set all four rod points."
-            elif key == ord("b") and manual:
+                    message = "请设置全部四个料杆位置点。"
+            elif key_char == "b" and manual:
                 roller_anchors.clear()
                 angles[:] = [None, None]
                 rod_points[:] = [None] * ROD_COUNT
                 marking_anchors, active, message, mouse_point = True, 0, "", None
             elif key in (ord("2"), ord("6")):
                 active = WARNING_ROLLERS.index(int(chr(key)))
-            elif key == ord("r"):
-                angles[:], active, message = [None, None], 0, ""
-            elif key in (10, 13) and not manual:
-                start_rods()
+            elif key_char == "r":
+                angles[:], active, message, mouse_point = [None, None], 0, "", None
+            elif key in (10, 13):
+                finish_directions()
     finally:
         try:
             cv2.destroyWindow(widget)
@@ -414,10 +576,9 @@ def corner_preview(corners, width, confirmed=False, warning_lines=None):
     columns = (width // 2, width // 6, width // 6)
     columns += (width - sum(columns),)
     strip = np.full((178, width, 3), (29, 37, 49), dtype=np.uint8)
-    font = cv2.FONT_HERSHEY_SIMPLEX
 
     def panel(image, x, w, title, color, image_top=30):
-        cv2.putText(strip, title, (x + 7, 23), font, .51, color, 1, cv2.LINE_AA)
+        put_text(strip, title, (x + 7, 23), color, .51, 1)
         if image is not None and image.size and w > 12:
             h, image_w = image.shape[:2]
             image_height = min(118, strip.shape[0] - image_top - 6)
@@ -433,16 +594,16 @@ def corner_preview(corners, width, confirmed=False, warning_lines=None):
             draw_box(overview, box, CORNER_COLORS[cls], CORNER_NAMES[cls], thickness=1)
             point = (round(box.x1 if cls == 1 else box.x2), round(box.y2))
             cv2.circle(overview, point, 3, CORNER_COLORS[cls], -1)
-    title = "Confirmation ROI" if confirmed else "Current ROI"
-    panel(overview, 0, columns[0], title if overview is not None else "Waiting for billet ROI", (230, 230, 230))
+    title = "确认时 ROI" if confirmed else "当前 ROI"
+    panel(overview, 0, columns[0], title if overview is not None else "等待钢坯 ROI", (230, 230, 230))
     x = columns[0]
     for cls, w in zip(CORNER_NAMES, columns[1:]):
         name = CORNER_NAMES[cls]
         box = corners.boxes.get(cls) if corners is not None else None
         if corners is not None and box is None:
             strip[:, x:x+w] = (29, 49, 75)
-            cv2.putText(strip, name + " NOT DETECTED", (x + 7, 23),
-                        font, min(.51, w / 300), (80, 204, 255), 1, cv2.LINE_AA)
+            put_text(strip, name + " 未检测到", (x + 7, 23),
+                     (80, 204, 255), min(.51, w / 300), 1)
             x += w
             continue
         crop = None
@@ -457,13 +618,13 @@ def corner_preview(corners, width, confirmed=False, warning_lines=None):
             title = name
             ox, oy = corners.points[cls]
             scale = min(.51, w / 330)
-            cv2.putText(strip, "x=%.1f" % ox, (x + 36, 23),
-                        font, scale, (110, 242, 137), 1, cv2.LINE_AA)
+            put_text(strip, "x=%.1f" % ox, (x + 36, 23),
+                     (110, 242, 137), scale, 1)
             side = 0 if cls == 1 else 1
             line = warning_lines[side] if warning_lines else None
             limit = "%.1f" % line.x_at(oy) if line is not None and line.covers(oy) else "--"
-            cv2.putText(strip, "%s %s" % ("L" if side == 0 else "R", limit), (x + 7, 43),
-                        font, scale, (107, 119, 255), 1, cv2.LINE_AA)
+            put_text(strip, "%s %s" % ("左" if side == 0 else "右", limit), (x + 7, 43),
+                     (107, 119, 255), scale, 1)
         panel(crop, x, w, title, CORNER_COLORS[cls], image_top=52)
         cv2.line(strip, (x, 0), (x, strip.shape[0]-1), (66, 78, 95), 1)
         x += w
@@ -480,11 +641,11 @@ def render_frame(frame, updates, width, confirmed_strip=None):
         warning_lines = sm.warning_lines
     img = frame.copy()
     if first.previous_state >= 2 and first.platform is not None:
-        draw_box(img, first.platform, (0, 200, 0), "lower platform 3")
+        draw_box(img, first.platform, (0, 200, 0), "下平台 3")
     for update in updates:
         if update.billet is not None:
             color = (255, 120, 0) if update is first else (255, 220, 70)
-            label = "Billet #%d" % update.track.billet_id
+            label = "钢坯 #%d" % update.track.billet_id
             draw_box(img, update.billet, color, label)
     if corners is not None:
         for cls, (x, y) in corners.points.items():
@@ -497,14 +658,21 @@ def render_frame(frame, updates, width, confirmed_strip=None):
     img = overlay_status(fit_width(img, width), sm.state, danger=danger, rod_warning=rod_warning)
     text = None
     if clearance is not None:
-        text = "L %s %.1f / %.1f     R %s %.1f / %.1f" % (
-            "SAFE" if clearance.left_safe else "DANGER", clearance.left_point[0], clearance.left_limit,
-            "SAFE" if clearance.right_safe else "DANGER", clearance.right_point[0], clearance.right_limit)
+        text = "左 %s %.1f / %.1f     右 %s %.1f / %.1f" % (
+            "安全" if clearance.left_safe else "危险", clearance.left_point[0], clearance.left_limit,
+            "安全" if clearance.right_safe else "危险", clearance.right_point[0], clearance.right_limit)
+        if clearance.safe:
+            if sm.covered_rods is None:
+                text += "     料杆点未标定"
+            else:
+                label = "料杆覆盖不足" if rod_warning else "料杆点覆盖"
+                text += "     %s %d/%d（至少需要 %d）" % (
+                    label, sm.covered_rods, ROD_COUNT, MIN_COVERED_RODS)
     elif sm.state == 1:
         if sm.stop_streak < sm.stop_frames:
-            text = "WAITING FOR STOP %d/%d" % (sm.stop_streak, sm.stop_frames)
+            text = "等待钢坯停稳 %d/%d" % (sm.stop_streak, sm.stop_frames)
         else:
-            text = "WAITING FOR VALID CLEARANCE"
+            text = "等待有效的警戒线判定"
     elif first.previous_state >= 2:
         billet, platform = first.billet, first.platform
         if first.previous_state == 2:
@@ -513,38 +681,24 @@ def render_frame(frame, updates, width, confirmed_strip=None):
                 "%.1f" % platform.y1 if platform is not None else "--")
         elif billet is None:
             if sm.state == 4:
-                text = "EXIT CONFIRMED: LOWER BILLET MISSING FOR %d FRAMES" % EXIT_MISS_FRAMES
+                text = "已确认离场：下方钢坯连续 %d 帧未检测到" % EXIT_MISS_FRAMES
             else:
-                text = "LOWER BILLET NOT DETECTED %d/%d" % (
+                text = "下方钢坯未检测到 %d/%d" % (
                     sm.exit_miss_streak, EXIT_MISS_FRAMES)
         else:
             text = "billet.x1=%s    lower_platform.x2=%s" % (
                 "%.1f" % billet.x1, "%.1f" % platform.x2 if platform is not None else "--")
     status = "    |    ".join(
-        "Billet #%d  State %d%s" % (update.track.billet_id, update.track.state,
-                                    " (waiting)" if update.blocked and update.track.state == 1 else "")
+        "钢坯 #%d  状态 %d%s" % (update.track.billet_id, update.track.state,
+                                 "（等待）" if update.blocked and update.track.state == 1 else "")
         for update in updates)
-    white = (255, 255, 255)
-    lines = [(text, white)] if text is not None else []
-    checking_transfer = sm.state == 2 or first.previous_state == 2
-    if checking_transfer or (clearance is not None and clearance.safe):
-        if sm.covered_rods is None:
-            rod_text = "ROD COVERAGE NOT CHECKED" if checking_transfer else "ROD POINTS NOT CALIBRATED"
-            rod_color = white
-        else:
-            result = "LOW" if sm.rod_shortage else "OK"
-            rod_text = "ROD COVERAGE %s %d/%d (MIN %d)" % (
-                result, sm.covered_rods, ROD_COUNT, MIN_COVERED_RODS)
-            rod_color = (107, 119, 255) if sm.rod_shortage else (110, 242, 137)
-        lines.append((rod_text, rod_color))
-    lines.append((status, white))
-    font, scale = cv2.FONT_HERSHEY_SIMPLEX, .56
-    panel_width = max(cv2.getTextSize(line, font, scale, 1)[0][0] for line, _ in lines) + 20
+    lines = [text, status] if text is not None else [status]
+    scale = .56
+    panel_width = max(_text_size(line, scale)[0] for line in lines) + 20
     top = max(0, img.shape[0] - 24 * len(lines) - 8)
     cv2.rectangle(img, (0, top), (panel_width, img.shape[0] - 1), (29, 37, 49), -1)
-    for i, (line, color) in enumerate(lines):
-        cv2.putText(img, line, (10, top + 19 + i * 24), font, scale,
-                    color, 1, cv2.LINE_AA)
+    for i, line in enumerate(lines):
+        put_text(img, line, (10, top + 19 + i * 24), (255, 255, 255), scale, 1)
     if strip is None or strip.shape[1] != img.shape[1]:
         strip = corner_preview(corners, img.shape[1], confirmed=sm.state == 2,
                                warning_lines=warning_lines)
@@ -575,11 +729,12 @@ class DetectionView:
         self.preview_track = None
         self.preview_clearance = None
         self.confirmed_strip = None
+        self.window_was_visible = False
 
     def open(self):
         if not self.no_window:
             cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-            print("[info] 窗口已打开：q / ESC 退出")
+            print("[info] 窗口已打开：q / ESC / 窗口 X 退出")
 
     def record_entry(self, frame, update, frame_number, keep_on_screen):
         entry = annotate_entry(frame, update.billet, update.platform)
@@ -622,7 +777,18 @@ class DetectionView:
         if view is not None and view is not self.shown_view:
             cv2.imshow(WINDOW_NAME, view)
             self.shown_view = view
-        return (cv2.waitKey(1 if frame_received else 30) & 0xFF) in (27, ord("q"))
+        key = cv2.waitKey(1 if frame_received else 30) & 0xFF
+        if key == 27 or (key != 0xFF and chr(key).lower() == "q"):
+            return True
+        try:
+            visible = cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE)
+            if visible > 0:
+                self.window_was_visible = True
+            elif visible == 0 or self.window_was_visible:
+                return True
+        except cv2.error:
+            return True
+        return False
 
     def close(self):
         if not self.no_window:

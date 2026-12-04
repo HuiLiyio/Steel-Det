@@ -38,7 +38,8 @@ def build_parser():
     p.add_argument("--roller-angles", nargs=2, type=float, metavar=("ANGLE2", "ANGLE6"),
                    help="直接指定第 2、6 根轴辊角度；从向下竖直起算，向右倾为正")
     p.add_argument("--calibrate-only", action="store_true", help="按输入模式完成标定并保存后退出")
-    p.add_argument("--calibration-image", help="虚拟模式使用的本地标定参考图，默认使用 Calibration.jpg")
+    p.add_argument("--calibration-image", help="虚拟模式的左右边界标定图，默认使用 Calibration.jpg")
+    p.add_argument("--rod-calibration-image", help="虚拟模式的料杆标定图，省略时使用 --calibration-image")
     p.add_argument("--calibration-file", help="读取或保存标定结果，默认使用项目内的 Calibration.json")
     p.add_argument("--device", default=config.DEFAULT_DEVICE, help="auto / mps / cpu")
     p.add_argument("--width", type=int, default=config.DISPLAY_WIDTH, help="窗口显示宽度")
@@ -64,13 +65,13 @@ def main():
         parser.error("--roi-imgsz 必须为正数，--roi-conf 必须在 (0, 1] 内")
     if args.roller_angles is not None and not all(-90 < angle < 90 for angle in args.roller_angles):
         parser.error("--roller-angles 的两个角度必须在 (-90, 90) 内")
-    if args.no_window and (args.calibrate_only or args.calibration_image):
-        parser.error("--calibrate-only 和 --calibration-image 需要窗口完成标定")
+    if args.no_window and (args.calibrate_only or args.calibration_image or args.rod_calibration_image):
+        parser.error("--calibrate-only 和标定图片参数需要窗口完成标定")
     if args.input_mode not in config.INPUT_MODES:
         parser.error("DEFAULT_INPUT_MODE 必须为 camera 或 virtual")
     virtual_mode = args.input_mode == "virtual"
-    if not virtual_mode and args.calibration_image:
-        parser.error("--calibration-image 仅用于 virtual 模式，camera 模式在预览中按 Enter 选帧")
+    if not virtual_mode and (args.calibration_image or args.rod_calibration_image):
+        parser.error("标定图片参数仅用于 virtual 模式，camera 模式在预览中按 Enter 选帧")
     if not virtual_mode and any(hasattr(args, option) for option in
                                 ("virtual_path", "virtual_interval", "virtual_loop")):
         parser.error("--virtual-path、--virtual-interval 和 --virtual-loop 仅用于 virtual 模式")
