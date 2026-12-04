@@ -43,9 +43,11 @@ def get_font(size):
 
 def _status_texts(state, danger=False, rod_warning=False):
     if rod_warning:
-        return ("危险", "状态1 · 料杆覆盖不足") if _FONT_PATH else ("DANGER", "STATE 1 | LOW ROD COVERAGE")
+        return (("危险", "状态%d · 料杆覆盖不足" % state) if _FONT_PATH
+                else ("DANGER", "STATE %d | LOW ROD COVERAGE" % state))
     if danger:
-        return ("危险", "状态1 · 超出警戒范围") if _FONT_PATH else ("DANGER", "STATE 1")
+        return (("危险", "状态%d · 超出警戒范围" % state) if _FONT_PATH
+                else ("DANGER", "STATE %d | OUTSIDE WARNING LINES" % state))
     if not _FONT_PATH:
         return {
             0: ("NOT ENTERED", "STATE 0"),
@@ -57,7 +59,7 @@ def _status_texts(state, danger=False, rod_warning=False):
     return {
         0: ("未进入", "状态0 · 未进入"),
         1: ("检查中", "状态1 · 已进入平台"),
-        2: ("横移检测", "状态2 · 通过警戒线"),
+        2: ("横移检测", "状态2 · 检测下平台"),
         3: ("等待离场", "状态3 · 已进入下平台"),
         4: ("已离场", "状态4 · 离开下平台"),
     }[state]
@@ -490,7 +492,7 @@ def render_frame(frame, updates, width, confirmed_strip=None):
             point = (round(x), round(y))
             cv2.circle(img, point, 5, color, -1, cv2.LINE_AA)
             put_text(img, CORNER_NAMES[cls], (point[0]+7, point[1]+19), color, .6, 1)
-    has_clearance_result = sm.state == 1 and clearance is not None
+    has_clearance_result = clearance is not None
     danger = has_clearance_result and not clearance.safe
     rod_warning = has_clearance_result and clearance.safe and sm.rod_shortage
     img = overlay_status(fit_width(img, width), sm.state, danger=danger, rod_warning=rod_warning)
@@ -598,7 +600,8 @@ class DetectionView:
             self.confirmed_strip = None
 
         self.frame_view, strip = render_frame(frame, updates, self.width, self.confirmed_strip)
-        if first.corners is not None and first.clearance is not None and first.clearance.safe:
+        if (first.corners is not None and first.clearance is not None
+                and (first.clearance.safe or track.state == 2)):
             self.preview_clearance = first.clearance
             self.confirmed_strip = strip
 
