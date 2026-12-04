@@ -5,10 +5,10 @@ import os
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CAMERA_IP = "192.168.9.74"
+CAMERA_IP = "192.168.9.75"
 RTSP_URL = "rtsp://admin:lgzb2593748@{ip}:554/Streaming/Channels/101".format(ip=CAMERA_IP)
-DET_MODEL = os.path.join("models", "1028-640-s.pt")
-ROI_MODEL = os.path.join("models", "4cls_roi_det_2.pt")
+DET_MODEL = os.path.join("models", "model-1-1202.pt")
+ROI_MODEL = os.path.join("models", "model-2-1203.pt")
 CALIBRATION_IMAGE = os.path.join(HERE, "Calibration.jpg")
 CALIBRATION_FILE = os.path.join(HERE, "Calibration.json")
 # 默认输入模式。camera 接真实 RTSP 相机，virtual 读取本地图片。
