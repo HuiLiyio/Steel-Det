@@ -454,7 +454,7 @@ class EntryStateMachine:
         """执行状态 1 的警戒线与料杆覆盖判定。
 
         corners 为当前帧的钢坯顶点检测结果，frame_size 为图像 (高, 宽)。
-        先检查警戒线，再在通过后统计覆盖点数。两项均通过时切换到状态 2。
+        先检查警戒线，再在通过后统计覆盖点数。判定完成后切换到状态 2，保留告警信息。
         返回警戒线判定结果，缺少判定条件时返回 None。
         """
         self.covered_rods = None
@@ -476,10 +476,11 @@ class EntryStateMachine:
                 self.note = "钢坯极值点的纵坐标超出警戒线范围"
                 return None
             self.note = "%s：左 %.1f vs %.1f；右 %.1f vs %.1f" % (
-                "警戒线通过" if clearance.safe else "危险",
+                "警戒线通过" if clearance.safe else "危险：超出警戒范围",
                 clearance.left_point[0], clearance.left_limit,
                 clearance.right_point[0], clearance.right_limit)
             if not clearance.safe:
+                self.state = 2
                 return clearance
             if self.rod_points is None:
                 self.note += " | 等待四根料杆位置点标定"
@@ -490,8 +491,7 @@ class EntryStateMachine:
             label = "料杆预警：覆盖不足" if self.rod_shortage else "料杆覆盖"
             self.note += " | %s %d/%d，至少 %d 个点" % (
                 label, self.covered_rods, ROD_COUNT, MIN_COVERED_RODS)
-            if not self.rod_shortage:
-                self.state = 2
+            self.state = 2
             return clearance
         return None
 
@@ -563,7 +563,7 @@ class EntryStateMachine:
                 self.note = "已进入上平台，等待前一块钢坯离场"
             elif self.observe_stop(billet):
                 if self.stationary_clearance is None:
-                    # 未通过或无法判定时，只要仍停稳，下一帧继续推理。
+                    # 无法判断警戒线时，只要仍停稳，下一帧继续推理。
                     corners = infer_corners(billet)
                     clearance = self.update_clearance(corners, frame_size)
                     if clearance is not None and clearance.safe:
