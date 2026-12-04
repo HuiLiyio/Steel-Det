@@ -72,10 +72,10 @@ class HikCameraStream:
         self.thread = threading.Thread(target=self._capture_loop, daemon=True) # 执行self._capture_loop开始拉流
         self.thread.start()
 
-    def read(self):
+    def read(self, timeout=1):
         """读取最新帧（非阻塞）"""
         try:
-            return True, self.frame_queue.get(timeout=1)
+            return True, self.frame_queue.get(timeout=timeout)
         except queue.Empty:
             return False, None
 
